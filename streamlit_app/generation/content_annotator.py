@@ -155,7 +155,9 @@ def annotate_generated_content(app_instance: Any) -> Optional[pd.DataFrame]:
                 )
 
                 cost_for_one = openai_api_calculate_cost(
-                    usage, app_instance.selected_model
+                    usage,
+                    app_instance.selected_model,
+                    provider=getattr(app_instance, "selected_provider", None),
                 )
                 total_cost_estimate = cost_for_one * len(generated_df)
 

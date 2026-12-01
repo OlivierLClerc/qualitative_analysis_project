@@ -26,9 +26,11 @@ from typing import List, Dict, Optional, Union, Mapping, Any, Tuple
 
 # Import utility functions
 from qualitative_analysis.metrics.utils import (
+    aggregate_metric_rows_over_runs,
     compute_majority_vote,
     ensure_numeric_columns,
 )
+from qualitative_analysis.metrics.agreement_ceiling import compute_maximum_mean_kappa
 
 
 def compute_cohens_kappa(
@@ -227,7 +229,6 @@ def compute_detailed_kappa_metrics(
         List of valid labels, by default None
     kappa_weights : Optional[str], optional
         Weighting scheme for kappa calculation ('linear', 'quadratic', or None), by default None
-
     Returns
     -------
     Dict[str, Any]
@@ -302,6 +303,7 @@ def compute_kappa_metrics(
     kappa_weights: Optional[str] = None,
     show_runs: bool = False,
     coerce_numeric_columns: bool = True,
+    validation_ground_truth_column: Optional[str] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]:
     """
     Compute kappa metrics from detailed results DataFrame.
@@ -316,15 +318,26 @@ def compute_kappa_metrics(
         List of valid labels.
     kappa_weights : Optional[str], optional
         Weighting scheme for kappa calculation ('linear', 'quadratic', or None), by default None
+    show_runs : bool, optional
+        If True, return each run followed by an aggregate row. The aggregate
+        metric columns are means of the per-run values and companion ``_std``
+        columns report their population standard deviations. If False, return
+        only the aggregate rows.
+    validation_ground_truth_column : str, optional
+        Consensus ground-truth column used for rows whose ``split`` is
+        ``"val"``. Training rows continue to use the majority of
+        ``annotation_columns``.
 
     Returns
     -------
     Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]
         A tuple containing:
-        - A DataFrame with aggregated kappa metrics including:
+        - A DataFrame with per-run and/or across-run kappa metrics including:
           * accuracy_GT_train/val: Model accuracy against ground truth (majority vote)
           * kappa_GT_train/val: Model kappa against ground truth (majority vote)
           * mean_kappa_llm_human: Mean kappa between LLM and individual human annotators
+          * maximum_mean_kappa_llm_human: Exact in-sample ceiling for one
+            synthetic annotator compared with all human annotators
           * mean_human_human_agreement: Mean kappa between human annotators
           * {annotator}_accuracy_GT: Individual human accuracy against ground truth
           * {annotator}_kappa_GT: Individual human kappa against ground truth
@@ -347,6 +360,8 @@ def compute_kappa_metrics(
         "iteration",
         "ModelPrediction",
     ] + annotation_columns
+    if validation_ground_truth_column is not None:
+        required_columns.append(validation_ground_truth_column)
     missing_columns = [
         col for col in required_columns if col not in detailed_results_df.columns
     ]
@@ -362,13 +377,19 @@ def compute_kappa_metrics(
     # Keep legacy coercion for existing notebook workflows, but allow callers that
     # already prepared the data to preserve text or float labels.
     if coerce_numeric_columns:
+        numeric_columns = ["ModelPrediction"] + annotation_columns
+        if validation_ground_truth_column is not None:
+            numeric_columns.append(validation_ground_truth_column)
         detailed_results_df = ensure_numeric_columns(
-            detailed_results_df, ["ModelPrediction"] + annotation_columns
+            detailed_results_df, numeric_columns
         )
 
-    # Determine grouping based on show_runs parameter
-    if show_runs:
-        # For show_runs=True, we need to handle both single and multi-iteration scenarios
+    # Metrics are always computed within each stochastic run when run metadata
+    # is available. ``show_runs`` only controls whether those detail rows are
+    # returned alongside their mean/std summary.
+    has_run_dimension = "run" in detailed_results_df.columns
+    if has_run_dimension:
+        # Handle single- and multi-iteration scenarios separately.
         # We'll process them separately to ensure proper grouping
 
         # Check if we have prompt_iteration column for iterative improvement
@@ -422,7 +443,7 @@ def compute_kappa_metrics(
         all_groups = [(group_key, group, "aggregated") for group_key, group in grouped]
 
     for group_info in all_groups:
-        if show_runs:
+        if has_run_dimension:
             group_key, group, group_type = group_info
             prompt_name, iteration, run = group_key
         else:
@@ -446,11 +467,18 @@ def compute_kappa_metrics(
         val_model_predictions = (
             val_data["ModelPrediction"].tolist() if use_validation_set else []
         )
-        val_human_annotations = (
-            {col: val_data[col].tolist() for col in annotation_columns}
-            if use_validation_set
-            else {}
-        )
+        if use_validation_set and validation_ground_truth_column is not None:
+            val_human_annotations = {
+                validation_ground_truth_column: val_data[
+                    validation_ground_truth_column
+                ].tolist()
+            }
+        else:
+            val_human_annotations = (
+                {col: val_data[col].tolist() for col in annotation_columns}
+                if use_validation_set
+                else {}
+            )
 
         # Initialize aggregated metrics
         aggregated_metrics = {
@@ -464,10 +492,12 @@ def compute_kappa_metrics(
 
         # Add n_runs only for aggregated results
         if run == "aggregated":
-            aggregated_metrics["n_runs"] = len(set(group["run"]))
+            aggregated_metrics["n_runs"] = (
+                len(set(group["run"])) if "run" in group else 1
+            )
 
         # Add prompt iteration info if available
-        if "prompt_iteration" in detailed_results_df.columns and show_runs:
+        if "prompt_iteration" in detailed_results_df.columns and has_run_dimension:
             aggregated_metrics["prompt_iteration"] = (
                 group["prompt_iteration"].iloc[0] if len(group) > 0 else iteration
             )
@@ -505,6 +535,15 @@ def compute_kappa_metrics(
                 aggregated_metrics["mean_kappa_llm_human"] = train_kappa_metrics[
                     "mean_llm_human_agreement"
                 ]
+                kappa_ceiling = compute_maximum_mean_kappa(
+                    human_annotations=train_data[annotation_columns],
+                    labels=labels,
+                    weights=kappa_weights,
+                )
+                aggregated_metrics["maximum_mean_kappa_llm_human"] = kappa_ceiling[
+                    "maximum_mean_kappa"
+                ]
+                aggregated_metrics["N_kappa_ceiling_train"] = kappa_ceiling["n_items"]
                 aggregated_metrics["mean_human_human_agreement"] = train_kappa_metrics[
                     "mean_human_human_agreement"
                 ]
@@ -554,171 +593,16 @@ def compute_kappa_metrics(
                 aggregated_metrics["accuracy_GT_val"] = accuracy_val
                 aggregated_metrics["kappa_GT_val"] = kappa_val
 
-                # Compute detailed kappa metrics for validation data
-                val_kappa_metrics = compute_detailed_kappa_metrics(
-                    model_predictions=val_model_predictions,
-                    human_annotations=val_human_annotations,
-                    labels=labels,
-                    kappa_weights=kappa_weights,
-                )
-
-                # Add mean agreement scores to aggregated metrics with clearer naming
-                aggregated_metrics["mean_kappa_llm_human_val"] = val_kappa_metrics[
-                    "mean_llm_human_agreement"
-                ]
-                aggregated_metrics["mean_human_human_agreement_val"] = (
-                    val_kappa_metrics["mean_human_human_agreement"]
-                )
-
-                # Compute individual human annotator metrics against ground truth (majority vote) for validation
-                for annotator_name, annotations in val_human_annotations.items():
-
-                    # Compute kappa of this human annotator vs ground truth
-                    human_kappa_gt = compute_cohens_kappa(
-                        val_ground_truth,
-                        annotations,
-                        labels=labels,
-                        weights=kappa_weights,
-                    )
-                    aggregated_metrics[f"{annotator_name}_kappa_GT_val"] = (
-                        human_kappa_gt
-                    )
-
-            except Exception as e:
-                print(f"Error computing validation kappa metrics: {e}")
-
-        # Add to the list of aggregated results
-        all_aggregated_results.append(aggregated_metrics)
-
-    # If show_runs=True, we also need to create aggregated results for each scenario
-    if show_runs:
-        # Group by scenario to create aggregated results
-        scenario_grouped = detailed_results_df.groupby(["prompt_name", "iteration"])
-
-        for (prompt_name, iteration), scenario_group in scenario_grouped:
-            # Split data into train and validation sets
-            train_data = scenario_group[scenario_group["split"] == "train"]
-            val_data = scenario_group[scenario_group["split"] == "val"]
-
-            # Extract validation setting
-            use_validation_set = len(val_data) > 0
-            n_runs = len(set(scenario_group["run"]))
-
-            # Extract model predictions and human annotations for train data
-            train_model_predictions = train_data["ModelPrediction"].tolist()
-            train_human_annotations = {
-                col: train_data[col].tolist() for col in annotation_columns
-            }
-
-            # Extract model predictions and human annotations for validation data if available
-            val_model_predictions = (
-                val_data["ModelPrediction"].tolist() if use_validation_set else []
-            )
-            val_human_annotations = (
-                {col: val_data[col].tolist() for col in annotation_columns}
-                if use_validation_set
-                else {}
-            )
-
-            # Initialize aggregated metrics
-            aggregated_metrics = {
-                "prompt_name": prompt_name,
-                "iteration": int(iteration),  # Ensure iteration is int
-                "run": "aggregated",  # Mark as aggregated
-                "n_runs": n_runs,
-                "use_validation_set": use_validation_set,
-                "N_train": len(train_data),
-                "N_val": len(val_data) if use_validation_set else 0,
-            }
-
-            # Compute metrics for train data
-            if train_model_predictions and all(
-                len(annotations) > 0 for annotations in train_human_annotations.values()
-            ):
-                try:
-                    # Compute accuracy and kappa for train data
-                    train_ground_truth = compute_majority_vote(train_human_annotations)
-                    accuracy_train = accuracy_score(
-                        train_ground_truth, train_model_predictions
-                    )
-                    kappa_train = compute_cohens_kappa(
-                        train_ground_truth,
-                        train_model_predictions,
-                        labels=labels,
-                        weights=kappa_weights,
-                    )
-
-                    # Add basic metrics to aggregated_metrics with clearer naming
-                    aggregated_metrics["accuracy_GT_train"] = accuracy_train
-                    aggregated_metrics["kappa_GT_train"] = kappa_train
-
-                    # Compute detailed kappa metrics for train data
-                    train_kappa_metrics = compute_detailed_kappa_metrics(
-                        model_predictions=train_model_predictions,
-                        human_annotations=train_human_annotations,
-                        labels=labels,
-                        kappa_weights=kappa_weights,
-                    )
-
-                    # Add mean agreement scores to aggregated metrics with clearer naming
-                    aggregated_metrics["mean_kappa_llm_human"] = train_kappa_metrics[
-                        "mean_llm_human_agreement"
-                    ]
-                    aggregated_metrics["mean_human_human_agreement"] = (
-                        train_kappa_metrics["mean_human_human_agreement"]
-                    )
-
-                    # Compute individual human annotator metrics against ground truth (majority vote)
-                    for annotator_name, annotations in train_human_annotations.items():
-                        # Compute kappa of this human annotator vs ground truth
-                        human_kappa_gt = compute_cohens_kappa(
-                            train_ground_truth,
-                            annotations,
-                            labels=labels,
-                            weights=kappa_weights,
-                        )
-                        aggregated_metrics[f"{annotator_name}_kappa_GT"] = (
-                            human_kappa_gt
-                        )
-
-                except Exception as e:
-                    print(f"Error computing aggregated train kappa metrics: {e}")
-
-            # Compute metrics for validation data if available
-            if (
-                use_validation_set
-                and val_model_predictions
-                and all(
-                    len(annotations) > 0
-                    for annotations in val_human_annotations.values()
-                )
-            ):
-                try:
-                    # Compute accuracy and kappa for validation data
-                    val_ground_truth = compute_majority_vote(val_human_annotations)
-                    accuracy_val = accuracy_score(
-                        val_ground_truth, val_model_predictions
-                    )
-                    kappa_val = compute_cohens_kappa(
-                        val_ground_truth,
-                        val_model_predictions,
-                        labels=labels,
-                        weights=kappa_weights,
-                    )
-
-                    # Add basic metrics to aggregated_metrics with clearer naming
-                    aggregated_metrics["accuracy_GT_val"] = accuracy_val
-                    aggregated_metrics["kappa_GT_val"] = kappa_val
-
-                    # Compute detailed kappa metrics for validation data
+                if validation_ground_truth_column is None:
+                    # These comparisons are meaningful only when validation
+                    # contains independent annotators rather than one adjudicated
+                    # consensus label.
                     val_kappa_metrics = compute_detailed_kappa_metrics(
                         model_predictions=val_model_predictions,
                         human_annotations=val_human_annotations,
                         labels=labels,
                         kappa_weights=kappa_weights,
                     )
-
-                    # Add mean agreement scores to aggregated metrics with clearer naming
                     aggregated_metrics["mean_kappa_llm_human_val"] = val_kappa_metrics[
                         "mean_llm_human_agreement"
                     ]
@@ -726,9 +610,7 @@ def compute_kappa_metrics(
                         val_kappa_metrics["mean_human_human_agreement"]
                     )
 
-                    # Compute individual human annotator metrics against ground truth (majority vote) for validation
                     for annotator_name, annotations in val_human_annotations.items():
-                        # Compute kappa of this human annotator vs ground truth
                         human_kappa_gt = compute_cohens_kappa(
                             val_ground_truth,
                             annotations,
@@ -739,17 +621,35 @@ def compute_kappa_metrics(
                             human_kappa_gt
                         )
 
-                except Exception as e:
-                    print(f"Error computing aggregated validation kappa metrics: {e}")
+            except Exception as e:
+                print(f"Error computing validation kappa metrics: {e}")
 
-            # Add aggregated results to the list
-            all_aggregated_results.append(aggregated_metrics)
+        # Add to the list of aggregated results
+        all_aggregated_results.append(aggregated_metrics)
+
+    if has_run_dimension:
+        aggregated_run_metrics = aggregate_metric_rows_over_runs(all_aggregated_results)
+        all_aggregated_results.extend(aggregated_run_metrics)
 
     # Create DataFrame from the results
     summary_df = pd.DataFrame(all_aggregated_results)
 
+    if has_run_dimension and not show_runs:
+        summary_df = summary_df[summary_df["run"] == "aggregated"].reset_index(
+            drop=True
+        )
+
     # Ensure iteration column is int
     if "iteration" in summary_df.columns:
         summary_df["iteration"] = summary_df["iteration"].astype(int)
+
+    # Keep the ceiling visually adjacent to the observed metric in notebook tables.
+    observed_column = "mean_kappa_llm_human"
+    ceiling_column = "maximum_mean_kappa_llm_human"
+    if observed_column in summary_df and ceiling_column in summary_df:
+        columns = summary_df.columns.tolist()
+        columns.remove(ceiling_column)
+        columns.insert(columns.index(observed_column) + 1, ceiling_column)
+        summary_df = summary_df[columns]
 
     return summary_df, detailed_kappa_metrics

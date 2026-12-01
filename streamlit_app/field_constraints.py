@@ -1,5 +1,5 @@
 """
-Gemini structured-output field constraint helpers.
+Provider-independent output field constraint helpers.
 """
 
 from typing import Any, Dict, List, Optional, Sequence
@@ -33,13 +33,11 @@ def _sync_choice_widget_state(
 
 def render_field_constraints_editor(app_instance: Any, step_number: int) -> None:
     """
-    Render the Gemini-only field type and enum editor and persist its state.
+    Render field types and enums used to validate every provider's output.
     """
     selected_fields = getattr(app_instance, "selected_fields", []) or []
     if not selected_fields:
-        st.info(
-            "Add at least one field in the previous step to configure Gemini output constraints."
-        )
+        st.info("Add at least one field to configure output constraints.")
         return
 
     existing_field_types = getattr(
@@ -52,9 +50,9 @@ def render_field_constraints_editor(app_instance: Any, step_number: int) -> None
     field_types: Dict[str, str] = {}
     field_enums: Dict[str, List[Any]] = {}
 
-    st.markdown("**Structured Output (Gemini only)**")
+    st.markdown("**Output validation (all providers)**")
     st.caption(
-        "Define field types and optional allowed values for Gemini's response schema."
+        "Define types and allowed labels (for example 0, 1, 2). Invalid responses are marked as errors, not added as new classes. Gemini also receives these constraints as its response schema."
     )
 
     for field in selected_fields:
@@ -62,7 +60,14 @@ def render_field_constraints_editor(app_instance: Any, step_number: int) -> None
             st.markdown(f"**{field}**")
             col1, col2 = st.columns([2, 4])
 
-            default_type = existing_field_types.get(field, "string")
+            numeric_fields = {
+                mapping["llm_field"]
+                for mapping in getattr(app_instance, "evaluation_mappings", [])
+                if mapping.get("label_type") in {"Integer", "Float"}
+            }
+            default_type = existing_field_types.get(
+                field, "number" if field in numeric_fields else "string"
+            )
             with col1:
                 field_type_key = f"field_type_step{step_number}_{field}"
                 _sync_choice_widget_state(

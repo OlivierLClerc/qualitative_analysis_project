@@ -10,6 +10,8 @@ import streamlit as st
 
 from streamlit_app.evaluation_mappings import (
     LABEL_TYPE_OPTIONS,
+    KAPPA_WEIGHT_OPTIONS,
+    KRIPP_LEVEL_OPTIONS,
     EvaluationMapping,
     clear_evaluation_result_cache,
     create_default_mapping,
@@ -25,6 +27,9 @@ def _serialize_mappings(mappings: Sequence[Mapping[str, Any]]) -> List[tuple[Any
             mapping.get("llm_field"),
             tuple(mapping.get("human_columns", [])),
             mapping.get("label_type"),
+            mapping.get("kappa_weights"),
+            mapping.get("kripp_level_of_measurement"),
+            tuple(mapping.get("allowed_labels", [])),
         )
         for mapping in mappings
     ]
@@ -171,6 +176,41 @@ def render_evaluation_mapping_editor(
                 ),
             )
 
+        metric_col1, metric_col2 = st.columns(2)
+        weight_key = _widget_key(
+            ui_key_prefix, f"evaluation_mapping_weights_{mapping['id']}"
+        )
+        level_key = _widget_key(
+            ui_key_prefix, f"evaluation_mapping_level_{mapping['id']}"
+        )
+        default_weight = next(
+            name
+            for name, value in KAPPA_WEIGHT_OPTIONS.items()
+            if value == mapping.get("kappa_weights")
+        )
+        _sync_widget_state(
+            widget_key=weight_key,
+            default_value=default_weight,
+            valid_options=list(KAPPA_WEIGHT_OPTIONS),
+        )
+        level_options = ["nominal"] if label_type == "Text" else KRIPP_LEVEL_OPTIONS
+        default_level = mapping.get("kripp_level_of_measurement", level_options[0])
+        if default_level not in level_options:
+            default_level = level_options[0]
+        _sync_widget_state(
+            widget_key=level_key,
+            default_value=default_level,
+            valid_options=level_options,
+        )
+        with metric_col1:
+            weight_name = st.selectbox(
+                "Cohen's kappa weighting", list(KAPPA_WEIGHT_OPTIONS), key=weight_key
+            )
+        with metric_col2:
+            kripp_level = st.selectbox(
+                "Krippendorff measurement level", level_options, key=level_key
+            )
+
         if remove_clicked:
             removed_mapping_id = mapping["id"]
         else:
@@ -181,6 +221,9 @@ def render_evaluation_mapping_editor(
                     "llm_field": llm_field,
                     "human_columns": human_columns,
                     "label_type": label_type,
+                    "kappa_weights": KAPPA_WEIGHT_OPTIONS[weight_name],
+                    "kripp_level_of_measurement": kripp_level,
+                    "allowed_labels": list(mapping.get("allowed_labels", [])),
                 }
             )
 

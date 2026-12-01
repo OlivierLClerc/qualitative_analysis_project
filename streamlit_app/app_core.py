@@ -13,6 +13,7 @@ from streamlit_app.codebook_management import codebook_and_examples
 from streamlit_app.field_selection import select_fields
 from streamlit_app.llm_configuration import configure_llm
 from streamlit_app.analysis import run_analysis
+from streamlit_app.scenario_workflow import render_scenario_workflow
 from streamlit_app.evaluation import compare_with_external_judgments
 
 # Import generation modules
@@ -57,10 +58,21 @@ class QualitativeAnalysisApp:
         self.selected_model: Optional[str] = st.session_state.get(
             "selected_model", None
         )
+        self.selected_provider: Optional[str] = st.session_state.get(
+            "selected_provider", None
+        )
 
         self.selected_fields: List[str] = st.session_state.get("selected_fields", [])
         self.field_types: Dict[str, Any] = st.session_state.get("field_types", {})
         self.field_enums: Dict[str, List[Any]] = st.session_state.get("field_enums", {})
+        self.primary_label_field = st.session_state.get("primary_label_field")
+        self.null_fields_when_primary = st.session_state.get(
+            "null_fields_when_primary", {}
+        )
+        self.temperature = st.session_state.get("temperature", 0.0)
+        self.max_tokens = st.session_state.get("max_tokens", 5000)
+        self.n_completions = st.session_state.get("n_completions_input", 1)
+        self.ascii_normalization = st.session_state.get("ascii_normalization", False)
         self.results: List[Dict[str, Any]] = st.session_state.get("results", [])
 
         # Legacy label configuration kept for backward compatibility
@@ -155,6 +167,16 @@ class QualitativeAnalysisApp:
 
         # Step 5: Configure LLM (provider & model)
         self.llm_client = configure_llm(self)
+
+        workflow = st.radio(
+            "Execution workflow",
+            ["Single configuration", "Notebook scenarios"],
+            key="annotation_execution_workflow",
+            help="Notebook scenarios uses the notebook backend for model/codebook comparisons, completion voting, prompt refinement and separate GT evaluation.",
+        )
+        if workflow == "Notebook scenarios":
+            render_scenario_workflow(self)
+            return
 
         # Step 6: Run Analysis
         run_analysis(self)

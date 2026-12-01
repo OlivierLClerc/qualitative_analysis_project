@@ -16,12 +16,15 @@ Functions:
 
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 import krippendorff
 import itertools
 
 # Import utility functions
 from qualitative_analysis.metrics.utils import ensure_numeric_columns
+from qualitative_analysis.metrics.agreement_ceiling import (
+    compute_maximum_replacement_alpha,
+)
 
 
 def compute_krippendorff_non_inferiority(
@@ -34,6 +37,7 @@ def compute_krippendorff_non_inferiority(
     confidence_level: float = 90.0,
     random_seed: int = 42,
     verbose: bool = True,
+    labels: Optional[List[Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
     Test if model annotations are non-inferior to human annotations using Krippendorff's alpha.
@@ -66,6 +70,9 @@ def compute_krippendorff_non_inferiority(
         Random seed for reproducibility, by default 42
     verbose : bool, optional
         Whether to print detailed results, by default True
+    labels : list, optional
+        Ordered domain of valid labels. Supplying it also enables an exact
+        empirical maximum model-replacement alpha using the same domain.
 
     Returns
     -------
@@ -100,13 +107,6 @@ def compute_krippendorff_non_inferiority(
         # Detect annotators with no data at all
         annotator_mask = ~np.all(np.isnan(data), axis=1)
         if not np.all(annotator_mask):
-            empty_annotators = [
-                cols[i] for i, ok in enumerate(annotator_mask) if not ok
-            ]
-            # if verbose:
-            #     print(
-            #         f"⚠️ Warning: {empty_annotators} have no annotations and were excluded."
-            #     )
             data = data[annotator_mask, :]
 
         # Check for minimum conditions: at least 2 valid annotators and 2 annotated items
@@ -128,7 +128,10 @@ def compute_krippendorff_non_inferiority(
             return np.nan
 
         try:
-            return krippendorff.alpha(data, level_of_measurement=level_of_measurement)
+            alpha_kwargs = {"level_of_measurement": level_of_measurement}
+            if labels is not None:
+                alpha_kwargs["value_domain"] = labels
+            return krippendorff.alpha(data, **alpha_kwargs)
         except Exception as e:
             if verbose:
                 print(f"⚠️ Error computing α for {cols}: {e}")
@@ -191,6 +194,20 @@ def compute_krippendorff_non_inferiority(
                 ]
                 alpha_M = np.mean(alpha_model_groups)
 
+                ceiling_labels = labels
+                if ceiling_labels is None:
+                    observed_labels = pd.to_numeric(
+                        pd.Series(train_data[annotation_columns].to_numpy().ravel()),
+                        errors="coerce",
+                    ).dropna()
+                    ceiling_labels = sorted(observed_labels.unique().tolist())
+                alpha_ceiling = compute_maximum_replacement_alpha(
+                    human_annotations=train_data[annotation_columns],
+                    labels=ceiling_labels,
+                    level_of_measurement=level_of_measurement,
+                )
+                maximum_alpha_M = alpha_ceiling["maximum_mean_replacement_alpha"]
+
                 # Observed difference
                 observed_difference = alpha_M - alpha_H
 
@@ -227,6 +244,8 @@ def compute_krippendorff_non_inferiority(
                     "run": run_id,
                     "alpha_human_groups": alpha_H,
                     "alpha_model_groups": alpha_M,
+                    "maximum_alpha_model_groups": maximum_alpha_M,
+                    "n_items_alpha_ceiling": alpha_ceiling["n_items"],
                     "difference": observed_difference,
                     "ci_lower": ci_low,
                     "ci_upper": ci_high,
@@ -274,6 +293,9 @@ def compute_krippendorff_non_inferiority(
 
             mean_alpha_M = np.mean([r["alpha_model_groups"] for r in run_results])
             std_alpha_M = np.std([r["alpha_model_groups"] for r in run_results])
+            maximum_alpha_M = np.mean(
+                [r["maximum_alpha_model_groups"] for r in run_results]
+            )
 
             mean_difference = np.mean([r["difference"] for r in run_results])
             std_difference = np.std([r["difference"] for r in run_results])
@@ -293,6 +315,7 @@ def compute_krippendorff_non_inferiority(
                 "alpha_human_trios_std": std_alpha_H,
                 "alpha_model_trios_mean": mean_alpha_M,
                 "alpha_model_trios_std": std_alpha_M,
+                "maximum_alpha_model_trios_mean": maximum_alpha_M,
                 "difference_mean": mean_difference,
                 "difference_std": std_difference,
                 "ci_lower_mean": mean_ci_low,
@@ -365,6 +388,12 @@ def print_non_inferiority_results(
         print(
             f"Model trios α: {agg['alpha_model_trios_mean']:.4f} ± {agg['alpha_model_trios_std']:.4f}"
         )
+        if "maximum_alpha_model_trios_mean" in agg:
+            print(
+                "Maximum possible model trios α: "
+                f"{agg['maximum_alpha_model_trios_mean']:.4f} "
+                "(exact in-sample ceiling)"
+            )
         print(
             f"Δ = model − human = {agg['difference_mean']:+.4f} ± {agg['difference_std']:.4f}"
         )
@@ -395,8 +424,13 @@ def print_non_inferiority_results(
                 run_id = run_result["run"]
                 confidence_level = agg.get("confidence_level", 90.0)
                 print(f"  Run {run_id}:")
-                print(f"    Human trios α: {run_result['alpha_human_trios']:.4f}")
-                print(f"    Model trios α: {run_result['alpha_model_trios']:.4f}")
+                print(f"    Human groups α: {run_result['alpha_human_groups']:.4f}")
+                print(f"    Model groups α: {run_result['alpha_model_groups']:.4f}")
+                if "maximum_alpha_model_groups" in run_result:
+                    print(
+                        "    Maximum possible model groups α: "
+                        f"{run_result['maximum_alpha_model_groups']:.4f}"
+                    )
                 print(f"    Δ = model − human = {run_result['difference']:+.4f}")
                 print(
                     f"    {confidence_level:.0f}% CI: [{run_result['ci_lower']:.4f}, {run_result['ci_upper']:.4f}]"
@@ -409,3 +443,58 @@ def print_non_inferiority_results(
                     print(
                         f"    ❌ Non-inferiority NOT demonstrated (margin = {run_result['non_inferiority_margin']})"
                     )
+
+
+def krippendorff_results_to_dataframe(
+    non_inferiority_results: Dict[str, Dict[str, Any]],
+    show_runs: bool = False,
+) -> pd.DataFrame:
+    """Return non-inferiority results as a compact display table.
+
+    The maximum column is placed immediately after the observed model alpha.
+    It is an exact descriptive ceiling on the same observed human annotation
+    matrix, not an uncertainty bound or an out-of-sample estimate.
+    """
+    rows = []
+    for scenario_key, results in non_inferiority_results.items():
+        if show_runs:
+            for run_result in results.get("run_results", []):
+                rows.append(
+                    {
+                        "scenario": scenario_key,
+                        "run": run_result["run"],
+                        "alpha_human": run_result["alpha_human_groups"],
+                        "alpha_model": run_result["alpha_model_groups"],
+                        "maximum_possible_alpha_model": run_result.get(
+                            "maximum_alpha_model_groups"
+                        ),
+                        "difference": run_result["difference"],
+                        "ci_lower": run_result["ci_lower"],
+                        "ci_upper": run_result["ci_upper"],
+                        "non_inferiority_passed": run_result[
+                            "non_inferiority_demonstrated"
+                        ],
+                    }
+                )
+
+        aggregated = results.get("aggregated_metrics", {})
+        if aggregated:
+            rows.append(
+                {
+                    "scenario": scenario_key,
+                    "run": "aggregated",
+                    "alpha_human": aggregated.get("alpha_human_trios_mean"),
+                    "alpha_model": aggregated.get("alpha_model_trios_mean"),
+                    "maximum_possible_alpha_model": aggregated.get(
+                        "maximum_alpha_model_trios_mean"
+                    ),
+                    "difference": aggregated.get("difference_mean"),
+                    "ci_lower": aggregated.get("ci_lower_mean"),
+                    "ci_upper": aggregated.get("ci_upper_mean"),
+                    "non_inferiority_passed": (
+                        f"{aggregated.get('n_non_inferior', 0)}/"
+                        f"{aggregated.get('n_runs', 0)} runs"
+                    ),
+                }
+            )
+    return pd.DataFrame(rows)

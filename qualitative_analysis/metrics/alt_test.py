@@ -495,8 +495,10 @@ def run_alt_test_on_results(
     """
     Run ALT test on detailed results DataFrame.
 
-    This function computes ALT test metrics for each run separately and then
-    aggregates the results across runs by averaging the p-values for each annotator.
+    This function computes ALT test metrics for each run separately. Across
+    repeated runs it reports descriptive stability summaries (means, standard
+    deviations, and the fraction of runs that pass) while retaining the original
+    per-run p-values. Dependent p-values are not combined.
 
     Parameters
     ----------
@@ -516,8 +518,8 @@ def run_alt_test_on_results(
     Returns
     -------
     pd.DataFrame
-        A DataFrame with ALT test metrics, including both per-run metrics and
-        aggregated metrics across runs.
+        A DataFrame with per-run ALT tests and descriptive stability summaries
+        across runs.
     """
     # For the final summary dataframe
     all_results = []
@@ -544,6 +546,34 @@ def run_alt_test_on_results(
         print("ALT test metrics will not be computed.")
         # Return empty DataFrame
         return pd.DataFrame()
+
+    if metric == "accuracy" and labels:
+
+        def is_configured_label(value: Any) -> bool:
+            value_text = str(value).strip()
+            for label in labels:
+                if value == label or value_text == str(label).strip():
+                    return True
+                try:
+                    if float(value) == float(label):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            return False
+
+        for column in ["ModelPrediction"] + annotation_columns:
+            observed = detailed_results_df[column].dropna().tolist()
+            invalid = sorted(
+                {
+                    str(value).strip()
+                    for value in observed
+                    if not is_configured_label(value)
+                }
+            )
+            if invalid:
+                raise ValueError(
+                    f"Column {column!r} contains labels outside {labels!r}: {invalid!r}"
+                )
 
     # Determine grouping based on show_runs parameter
     if show_runs:
@@ -792,165 +822,79 @@ def run_alt_test_on_results(
             "N_val": len(val_data) if use_validation_set else 0,
         }
 
-        # Aggregate train metrics across runs
-        train_key = (prompt_name, iteration, "train")
-        if train_key in p_values_by_run and len(p_values_by_run[train_key]) > 0:
-            # Get p-values and annotator columns for each run
-            train_runs = p_values_by_run[train_key]
+        # Repeated stochastic runs are separate ALT tests on the same items.
+        # Their p-values are dependent and must not be averaged into a synthetic
+        # hypothesis test. Instead, retain every run's p-values and summarize the
+        # stability of the decision and descriptive effect measures.
+        for split_name, split_suffix in (("train", "train"), ("val", "val")):
+            if split_name == "val" and not use_validation_set:
+                continue
 
-            if len(train_runs) == 1:
-                # Only one run, use the original metrics
-                run, p_values, annotator_cols = train_runs[0]
+            run_key = (prompt_name, iteration, split_name)
+            if run_key not in p_values_by_run:
+                continue
 
-                # Find the corresponding run metrics
-                for run_metrics in all_results:
-                    if (
-                        run_metrics["prompt_name"] == prompt_name
-                        and run_metrics["iteration"] == iteration
-                        and run_metrics["run"] == run
-                    ):
+            split_run_metrics = [
+                result
+                for result in all_results
+                if result["prompt_name"] == prompt_name
+                and result["iteration"] == iteration
+                and result["run"] != "aggregated"
+                and f"winning_rate_{split_suffix}" in result
+            ]
+            if not split_run_metrics:
+                continue
 
-                        # Copy metrics from the single run
-                        aggregated_metrics["winning_rate_train"] = run_metrics.get(
-                            "winning_rate_train"
-                        )
-                        aggregated_metrics["passed_alt_test_train"] = run_metrics.get(
-                            "passed_alt_test_train"
-                        )
-                        aggregated_metrics["avg_adv_prob_train"] = run_metrics.get(
-                            "avg_adv_prob_train"
-                        )
-                        aggregated_metrics["p_values_train"] = run_metrics.get(
-                            "p_values_train"
-                        )
-                        break
-            else:
-                # Multiple runs, average p-values and recompute metrics
-                # First, ensure all runs have the same annotators in the same order
-                all_annotators = train_runs[0][2]  # Annotator columns from first run
+            winning_rates = np.array(
+                [
+                    result[f"winning_rate_{split_suffix}"]
+                    for result in split_run_metrics
+                ],
+                dtype=float,
+            )
+            pass_decisions = np.array(
+                [
+                    result[f"passed_alt_test_{split_suffix}"]
+                    for result in split_run_metrics
+                ],
+                dtype=float,
+            )
+            advantage_probabilities = np.array(
+                [
+                    result[f"avg_adv_prob_{split_suffix}"]
+                    for result in split_run_metrics
+                ],
+                dtype=float,
+            )
 
-                # Initialize arrays to store p-values for each annotator across runs
-                avg_p_values_train: List[float] = []
-                for i in range(len(all_annotators)):
-                    p_values_for_annotator = []
-                    for run, p_values, _ in train_runs:
-                        if i < len(p_values) and not np.isnan(p_values[i]):
-                            p_values_for_annotator.append(p_values[i])
-
-                    # Compute average p-value for this annotator
-                    if p_values_for_annotator:
-                        avg_p_values_train.append(
-                            float(np.mean(p_values_for_annotator))
-                        )
-                    else:
-                        avg_p_values_train.append(float(np.nan))
-
-                # Apply Benjamini-Yekutieli correction to the averaged p-values
-                valid_p_values = [p for p in avg_p_values_train if not np.isnan(p)]
-                if valid_p_values:
-                    rejections = benjamini_yekutieli_correction(
-                        valid_p_values, alpha=alpha
-                    )
-                    winning_rate = np.mean(rejections)
-
-                    # Compute average advantage probability
-                    avg_adv_probs = []
-                    for run_metrics in all_results:
-                        if (
-                            run_metrics["prompt_name"] == prompt_name
-                            and run_metrics["iteration"] == iteration
-                            and "avg_adv_prob_train" in run_metrics
-                        ):
-                            avg_adv_probs.append(run_metrics["avg_adv_prob_train"])
-
-                    avg_adv_prob = np.mean(avg_adv_probs) if avg_adv_probs else np.nan
-
-                    # Add aggregated metrics
-                    aggregated_metrics["winning_rate_train"] = winning_rate
-                    aggregated_metrics["passed_alt_test_train"] = winning_rate >= 0.5
-                    aggregated_metrics["avg_adv_prob_train"] = avg_adv_prob
-                    aggregated_metrics["p_values_train"] = avg_p_values_train
-
-        # Aggregate validation metrics across runs
-        val_key = (prompt_name, iteration, "val")
-        if (
-            use_validation_set
-            and val_key in p_values_by_run
-            and len(p_values_by_run[val_key]) > 0
-        ):
-            # Get p-values and annotator columns for each run
-            val_runs = p_values_by_run[val_key]
-
-            if len(val_runs) == 1:
-                # Only one run, use the original metrics
-                run, p_values, annotator_cols = val_runs[0]
-
-                # Find the corresponding run metrics
-                for run_metrics in all_results:
-                    if (
-                        run_metrics["prompt_name"] == prompt_name
-                        and run_metrics["iteration"] == iteration
-                        and run_metrics["run"] == run
-                    ):
-
-                        # Copy metrics from the single run
-                        aggregated_metrics["winning_rate_val"] = run_metrics.get(
-                            "winning_rate_val"
-                        )
-                        aggregated_metrics["passed_alt_test_val"] = run_metrics.get(
-                            "passed_alt_test_val"
-                        )
-                        aggregated_metrics["avg_adv_prob_val"] = run_metrics.get(
-                            "avg_adv_prob_val"
-                        )
-                        aggregated_metrics["p_values_val"] = run_metrics.get(
-                            "p_values_val"
-                        )
-                        break
-            else:
-                # Multiple runs, average p-values and recompute metrics
-                # First, ensure all runs have the same annotators in the same order
-                all_annotators = val_runs[0][2]  # Annotator columns from first run
-
-                # Initialize arrays to store p-values for each annotator across runs
-                avg_p_values: List[float] = []
-                for i in range(len(all_annotators)):
-                    p_values_for_annotator = []
-                    for run, p_values, _ in val_runs:
-                        if i < len(p_values) and not np.isnan(p_values[i]):
-                            p_values_for_annotator.append(p_values[i])
-
-                    # Compute average p-value for this annotator
-                    if p_values_for_annotator:
-                        avg_p_values.append(float(np.mean(p_values_for_annotator)))
-                    else:
-                        avg_p_values.append(float(np.nan))
-
-                # Apply Benjamini-Yekutieli correction to the averaged p-values
-                valid_p_values = [p for p in avg_p_values if not np.isnan(p)]
-                if valid_p_values:
-                    rejections = benjamini_yekutieli_correction(
-                        valid_p_values, alpha=alpha
-                    )
-                    winning_rate = np.mean(rejections)
-
-                    # Compute average advantage probability
-                    avg_adv_probs = []
-                    for run_metrics in all_results:
-                        if (
-                            run_metrics["prompt_name"] == prompt_name
-                            and run_metrics["iteration"] == iteration
-                            and "avg_adv_prob_val" in run_metrics
-                        ):
-                            avg_adv_probs.append(run_metrics["avg_adv_prob_val"])
-
-                    avg_adv_prob = np.mean(avg_adv_probs) if avg_adv_probs else np.nan
-
-                    # Add aggregated metrics
-                    aggregated_metrics["winning_rate_val"] = winning_rate
-                    aggregated_metrics["passed_alt_test_val"] = winning_rate >= 0.5
-                    aggregated_metrics["avg_adv_prob_val"] = avg_adv_prob
-                    aggregated_metrics["p_values_val"] = avg_p_values
+            pass_rate = float(np.nanmean(pass_decisions))
+            aggregated_metrics[f"winning_rate_{split_suffix}"] = float(
+                np.nanmean(winning_rates)
+            )
+            aggregated_metrics[f"winning_rate_{split_suffix}_std"] = float(
+                np.nanstd(winning_rates)
+            )
+            aggregated_metrics[f"pass_rate_{split_suffix}"] = pass_rate
+            aggregated_metrics[f"all_runs_passed_alt_test_{split_suffix}"] = bool(
+                np.all(pass_decisions == 1)
+            )
+            aggregated_metrics[f"any_run_passed_alt_test_{split_suffix}"] = bool(
+                np.any(pass_decisions == 1)
+            )
+            aggregated_metrics[f"avg_adv_prob_{split_suffix}"] = float(
+                np.nanmean(advantage_probabilities)
+            )
+            aggregated_metrics[f"avg_adv_prob_{split_suffix}_std"] = float(
+                np.nanstd(advantage_probabilities)
+            )
+            aggregated_metrics[f"p_values_{split_suffix}_by_run"] = [
+                {"run": run, "p_values": p_values}
+                for run, p_values, _ in p_values_by_run[run_key]
+            ]
+            aggregated_metrics["aggregation_method"] = (
+                "Per-run ALT tests with descriptive stability summaries; "
+                "p-values are not combined."
+            )
 
         # Always add aggregated metrics to the results
         all_results.append(aggregated_metrics)

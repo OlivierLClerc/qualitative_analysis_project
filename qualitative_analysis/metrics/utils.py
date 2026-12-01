@@ -12,12 +12,15 @@ Functions:
       
     - ensure_numeric_columns(df, columns, nullable=True):
       Ensures that specified columns in a DataFrame are converted to numeric types.
+
+    - aggregate_metric_rows_over_runs(run_rows):
+      Summarizes per-run metric rows using their mean and standard deviation.
 """
 
 import pandas as pd
 import numpy as np
 from collections import Counter
-from typing import Dict, List
+from typing import Any, Dict, List
 
 
 def compute_human_accuracies(df, annotation_columns, ground_truth_column="GroundTruth"):
@@ -136,3 +139,71 @@ def ensure_numeric_columns(
                 df_copy[col] = df_copy[col].fillna(-1).astype("int64")
 
     return df_copy
+
+
+def aggregate_metric_rows_over_runs(
+    run_rows: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Aggregate already-computed metrics across stochastic runs.
+
+    The same benchmark items occur in every run, so nonlinear metrics such as
+    Cohen's kappa and F-scores must first be computed within each run. This
+    helper then reports the arithmetic mean and population standard deviation
+    of those per-run values instead of recomputing metrics on concatenated rows.
+    """
+    if not run_rows:
+        return []
+
+    run_metrics_df = pd.DataFrame(run_rows)
+    required_columns = {"prompt_name", "iteration", "run"}
+    if not required_columns.issubset(run_metrics_df.columns):
+        return []
+
+    metadata_columns = {
+        "prompt_name",
+        "iteration",
+        "run",
+        "n_runs",
+        "use_validation_set",
+        "prompt_iteration",
+        "N_train",
+        "N_val",
+    }
+    aggregated_rows: List[Dict[str, Any]] = []
+
+    for (prompt_name, iteration), group in run_metrics_df.groupby(
+        ["prompt_name", "iteration"], dropna=False
+    ):
+        aggregated: Dict[str, Any] = {
+            "prompt_name": prompt_name,
+            "iteration": int(iteration),
+            "run": "aggregated",
+            "n_runs": int(group["run"].nunique()),
+            "use_validation_set": bool(group["use_validation_set"].any()),
+            "aggregation_method": "mean_and_std_over_runs",
+        }
+
+        for count_column in ("N_train", "N_val"):
+            if count_column not in group:
+                continue
+            counts = pd.to_numeric(group[count_column], errors="coerce").dropna()
+            if counts.empty:
+                continue
+            count_mean = float(counts.mean())
+            aggregated[count_column] = (
+                int(count_mean) if count_mean.is_integer() else count_mean
+            )
+            aggregated[f"{count_column}_std"] = float(counts.std(ddof=0))
+
+        for column in group.columns:
+            if column in metadata_columns:
+                continue
+            values = pd.to_numeric(group[column], errors="coerce").dropna()
+            if values.empty:
+                continue
+            aggregated[column] = float(values.mean())
+            aggregated[f"{column}_std"] = float(values.std(ddof=0))
+
+        aggregated_rows.append(aggregated)
+
+    return aggregated_rows

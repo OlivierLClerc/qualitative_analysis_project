@@ -42,6 +42,14 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "qualitative_analysis.metrics",
         "compute_detailed_kappa_metrics",
     ),
+    "compute_maximum_mean_kappa": (
+        "qualitative_analysis.metrics",
+        "compute_maximum_mean_kappa",
+    ),
+    "compute_maximum_replacement_alpha": (
+        "qualitative_analysis.metrics",
+        "compute_maximum_replacement_alpha",
+    ),
     "plot_confusion_matrices": (
         "qualitative_analysis.metrics",
         "plot_confusion_matrices",
@@ -78,10 +86,22 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "qualitative_analysis.cost_estimation",
         "openai_api_calculate_cost",
     ),
+    "get_model_pricing": (
+        "qualitative_analysis.cost_estimation",
+        "get_model_pricing",
+    ),
     # Logging
     "calculate_and_log": ("qualitative_analysis.logging", "calculate_and_log"),
     # Scenario runner
     "run_scenarios": ("qualitative_analysis.scenario_runner", "run_scenarios"),
+    "run_split_dimension_scenarios": (
+        "qualitative_analysis.scenario_runner",
+        "run_split_dimension_scenarios",
+    ),
+    "run_reasoning_judge_scenarios": (
+        "qualitative_analysis.scenario_runner",
+        "run_reasoning_judge_scenarios",
+    ),
 }
 
 

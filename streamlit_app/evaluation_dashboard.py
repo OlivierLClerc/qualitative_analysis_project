@@ -10,7 +10,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from qualitative_analysis.metrics.alt_test import run_alt_test_on_results
+from qualitative_analysis.metrics.alt_test import (
+    benjamini_yekutieli_correction,
+    run_alt_test_on_results,
+)
+from qualitative_analysis.metrics.alt_imbalance import run_alt_test_ipw
 from qualitative_analysis.metrics.classification import (
     ClassMetrics,
     compute_classification_metrics,
@@ -249,9 +253,13 @@ def compute_alt_test_results(
     evaluation_mappings: List[EvaluationMapping],
     epsilon_val: float,
     alpha_val: float,
+    use_ipw: bool = False,
+    random_state: int = 42,
 ) -> List[Dict[str, Any]]:
     return [
-        _compute_alt_test_result(results_df, mapping, epsilon_val, alpha_val)
+        _compute_alt_test_result(
+            results_df, mapping, epsilon_val, alpha_val, use_ipw, random_state
+        )
         for mapping in evaluation_mappings
     ]
 
@@ -444,6 +452,10 @@ def _render_kappa_results(
             annotation_column_label: len(annotation_columns),
             "Rows used": len(result["prepared"].analysis_data),
             "Headline metric": headline_metric,
+            "Kappa vs majority / GT": _format_metric(result_row.get("kappa_GT_train")),
+            "Maximum mean model-human kappa": _format_metric(
+                result_row.get("maximum_mean_kappa_llm_human")
+            ),
             "Status": "Computed",
         }
         if show_comparison_column:
@@ -485,6 +497,14 @@ def _render_kappa_results(
             )
             st.write(
                 f"**Mean Human-Human Agreement**: {_format_metric(result_row.get('mean_human_human_agreement'))}"
+            )
+            st.write(
+                f"**{comparison_entity_name} vs human majority**: {_format_metric(result_row.get('kappa_GT_train'))}"
+            )
+            st.caption(
+                "Maximum mean model-human kappa: "
+                f"{_format_metric(result_row.get('maximum_mean_kappa_llm_human'))}. "
+                "This is an in-sample ceiling for these human labels, not a guarantee on new data."
             )
         else:
             human_annotator = mapping["human_columns"][0]
@@ -642,15 +662,43 @@ def _compute_classification_result(
         )
 
     train_data = prepared.analysis_data[prepared.analysis_data["split"] == "train"]
-    train_model_predictions = train_data["ModelPrediction"].tolist()
-    train_human_annotations = {
-        column: train_data[column].tolist() for column in mapping["human_columns"]
-    }
-    direct_train_metrics = compute_classification_metrics(
-        model_coding=train_model_predictions,
-        human_annotations=train_human_annotations,
-        labels=prepared.labels,
-    )
+    per_run_metrics = [
+        compute_classification_metrics(
+            model_coding=run_data["ModelPrediction"].tolist(),
+            human_annotations={
+                column: run_data[column].tolist() for column in mapping["human_columns"]
+            },
+            labels=prepared.labels,
+        )
+        for _, run_data in train_data.groupby("run", sort=False)
+    ]
+    # Each stochastic run has equal weight, including when coverage differs.
+    # In particular, average ratios within runs rather than dividing pooled counts.
+    per_class_means = {}
+    for label in prepared.labels:
+        values = [
+            metrics["per_class_metrics"][label]["model"] for metrics in per_run_metrics
+        ]
+        if not values:
+            continue
+        mean_metrics = {
+            key: float(np.mean([dict(value)[key] for value in values]))
+            for key in values[0]
+        }
+        mean_metrics["false_positive_fraction"] = float(
+            np.mean(
+                [
+                    (
+                        value["false_positives"]
+                        / (value["false_positives"] + value["correct_count"])
+                        if value["false_positives"] + value["correct_count"]
+                        else 0.0
+                    )
+                    for value in values
+                ]
+            )
+        )
+        per_class_means[label] = {"model": mean_metrics}
 
     result_row = summary_df.iloc[0].to_dict()
     return {
@@ -659,7 +707,7 @@ def _compute_classification_result(
         "prepared": prepared,
         "summary_df": summary_df,
         "result_row": result_row,
-        "train_metrics": direct_train_metrics,
+        "train_metrics": {"per_class_metrics": per_class_means},
         "has_multiple_runs": result_row.get("n_runs", 1) > 1,
     }
 
@@ -741,13 +789,21 @@ def _render_classification_results(
                 "Value": _format_metric(result_row.get("global_error_rate_train")),
             },
             {
-                "Metric": "Training samples",
-                "Value": int(result_row.get("N_train", 0)),
+                "Metric": (
+                    "Mean evaluated samples per run"
+                    if result["has_multiple_runs"]
+                    else "Evaluated samples"
+                ),
+                "Value": result_row.get("N_train", 0),
             },
         ]
         st.table(pd.DataFrame(global_metrics_data))
 
         st.write("**Per-Class Metrics**")
+        if result["has_multiple_runs"]:
+            st.caption(
+                "Means across runs, not pooled predictions. Counts are mean counts per run."
+            )
         per_class_rows = _build_per_class_rows(
             result["train_metrics"]["per_class_metrics"],
             result["prepared"].labels,
@@ -834,6 +890,24 @@ def _render_alt_test_method(
         step=0.01,
         key=_widget_key(ui_key_prefix, "alt_test_alpha"),
     )
+    use_ipw = st.checkbox(
+        "Imbalance-aware ALT (Appendix D.1, exploratory)",
+        key=_widget_key(ui_key_prefix, "alt_test_ipw"),
+        help="Inverse-probability weighting balances observed reference classes. Missing classes cannot be recovered by weighting.",
+    )
+    random_state = 42
+    if use_ipw:
+        random_state = int(
+            st.number_input(
+                "IPW reference tie-breaking seed",
+                min_value=0,
+                value=42,
+                key=_widget_key(ui_key_prefix, "alt_test_ipw_seed"),
+            )
+        )
+        st.caption(
+            "Exploratory sensitivity analysis for discrete labels; inspect class coverage and effective sample sizes below."
+        )
 
     state_key = _state_key(ALT_METHOD, ui_key_prefix)
     if st.button(
@@ -841,7 +915,12 @@ def _render_alt_test_method(
         key=_widget_key(ui_key_prefix, "run_alt_test_button"),
     ):
         st.session_state[state_key] = compute_alt_test_results(
-            results_df, evaluation_mappings, epsilon_val, alpha_val
+            results_df,
+            evaluation_mappings,
+            epsilon_val,
+            alpha_val,
+            use_ipw,
+            random_state,
         )
 
     cached_results = st.session_state.get(state_key)
@@ -861,6 +940,8 @@ def _compute_alt_test_result(
     mapping: EvaluationMapping,
     epsilon_val: float,
     alpha_val: float,
+    use_ipw: bool = False,
+    random_state: int = 42,
 ) -> Dict[str, Any]:
     if len(mapping["human_columns"]) < 3:
         return _skipped_result(
@@ -882,6 +963,10 @@ def _compute_alt_test_result(
         )
 
     metric, alt_label_type = mapping_label_type_to_alt_test(mapping["label_type"])
+    if use_ipw:
+        return _compute_ipw_alt_result(
+            prepared, mapping, epsilon_val, alpha_val, alt_label_type, random_state
+        )
     alt_results_df = run_alt_test_on_results(
         detailed_results_df=prepared.analysis_data,
         annotation_columns=mapping["human_columns"],
@@ -915,6 +1000,63 @@ def _compute_alt_test_result(
     }
 
 
+def _compute_ipw_alt_result(
+    prepared, mapping, epsilon, alpha, label_type, random_state
+):
+    if mapping["label_type"] == "Float":
+        return _skipped_result(
+            mapping, "Imbalance-aware ALT supports discrete labels only.", prepared
+        )
+    rows, details = [], {}
+    for run, frame in prepared.analysis_data.query("split == 'train'").groupby(
+        "run", sort=False
+    ):
+        try:
+            result = run_alt_test_ipw(
+                df=frame,
+                annotation_columns=mapping["human_columns"],
+                epsilon=epsilon,
+                alpha=alpha,
+                labels=prepared.labels,
+                label_type=label_type,
+                random_state=random_state,
+            )
+        except ValueError as exc:
+            return _skipped_result(mapping, f"IPW ALT unavailable: {exc}", prepared)
+        details[run] = result
+        rows.append(
+            {
+                "run": run,
+                "passed_alt_test_train": result["passed_alt_test"],
+                "p_values_train": result["pvals"],
+                "winning_rate_train": result["winning_rate"],
+                "avg_adv_prob_train": result["average_advantage_probability"],
+            }
+        )
+    if not rows:
+        return _skipped_result(mapping, "No training rows for IPW ALT.", prepared)
+    aggregate = {
+        "run": "aggregated",
+        "n_runs": len(rows),
+        "winning_rate_train": float(
+            np.mean([row["winning_rate_train"] for row in rows])
+        ),
+        "avg_adv_prob_train": float(
+            np.mean([row["avg_adv_prob_train"] for row in rows])
+        ),
+    }
+    return {
+        "mapping": mapping,
+        "status": "ok",
+        "prepared": prepared,
+        "alt_results_df": pd.DataFrame(rows + [aggregate]),
+        "result_row": aggregate,
+        "alpha_value": alpha,
+        "has_multiple_runs": len(rows) > 1,
+        "ipw_details": details,
+    }
+
+
 def _render_alt_test_results(
     results: List[Dict[str, Any]],
     *,
@@ -941,6 +1083,7 @@ def _render_alt_test_results(
             continue
 
         result_row = result["result_row"]
+        passed, tested = _alt_pass_counts(result)
         summary_rows.append(
             {
                 "Mapping": mapping["name"],
@@ -950,10 +1093,11 @@ def _render_alt_test_results(
                     result_row.get("avg_adv_prob_train")
                 ),
                 "Status": (
-                    "Passed"
-                    if result_row.get("passed_alt_test_train", False)
-                    else "Did not pass"
+                    f"ALT passed in {passed}/{tested} runs"
+                    if tested
+                    else "Inconclusive"
                 ),
+                "Pass rate": f"{passed / tested:.1%}" if tested else "N/A",
             }
         )
 
@@ -975,41 +1119,52 @@ def _render_alt_test_results(
             continue
 
         result_row = result["result_row"]
-        if result["has_multiple_runs"]:
-            st.info(
-                f"Multiple runs detected: metrics were aggregated across {result_row.get('n_runs', 1)} runs."
-            )
-
-        p_values_train = result_row.get("p_values_train", [])
+        passed, tested = _alt_pass_counts(result)
         winning_rate = result_row.get("winning_rate_train", 0)
-        passed_test = result_row.get("passed_alt_test_train", False)
         avg_adv_prob = result_row.get("avg_adv_prob_train", 0)
-
-        if p_values_train:
-            st.table(
-                pd.DataFrame(
-                    _build_alt_test_rows(
-                        mapping["human_columns"],
-                        p_values_train,
-                        avg_adv_prob,
-                        result["alpha_value"],
-                        comparison_entity_name,
-                    )
-                )
+        st.write(f"**ALT passed in {passed}/{tested} runs**")
+        st.write(
+            f"**Pass rate:** {passed / tested:.1%}" if tested else "**Pass rate:** N/A"
+        )
+        st.caption(
+            "Each run is a separate ALT test. Pass rate describes stability; "
+            "p-values are not averaged or combined. Per-human decisions use "
+            "the backend's Benjamini–Yekutieli correction."
+        )
+        if "ipw_details" in result:
+            st.caption(
+                "Imbalance-aware ALT: Appendix D.1 approximation, weighted population variance, t degrees of freedom = effective n − 1."
             )
+            comparisons = [
+                comparison
+                for detail in result["ipw_details"].values()
+                for comparison in detail["comparisons"]
+            ]
+            if any(
+                comparison["missing_reference_classes"] for comparison in comparisons
+            ):
+                st.warning(
+                    "Some reference classes are absent. Weighting cannot establish performance on those categories."
+                )
+            if any(comparison["low_effective_n"] for comparison in comparisons):
+                st.warning(
+                    "Some effective sample sizes are below 30; interpret this sensitivity analysis cautiously."
+                )
 
         st.write(f"**Winning Rate (omega)**: {_format_metric(winning_rate)}")
         st.write(
             f"**Average {comparison_entity_name} Advantage (rho)**: {_format_metric(avg_adv_prob)}"
         )
 
-        if passed_test:
+        if tested and passed == tested:
             st.success(
-                "The selected comparison output passed the Alt-Test for this mapping."
+                "The selected comparison output passed ALT in every evaluated run."
             )
         else:
             st.warning(
-                "The selected comparison output did not pass the Alt-Test for this mapping."
+                "ALT did not pass in every run."
+                if tested
+                else "No valid per-run ALT decision is available."
             )
 
         if result["has_multiple_runs"]:
@@ -1022,6 +1177,20 @@ def _render_alt_test_results(
                     result,
                     comparison_entity_name=comparison_entity_name,
                 )
+        else:
+            _render_per_run_alt_test(
+                result, comparison_entity_name=comparison_entity_name
+            )
+
+
+def _alt_pass_counts(result: Dict[str, Any]) -> tuple[int, int]:
+    """Read real per-run decisions; aggregate NaNs must never become True."""
+    frame = result["alt_results_df"]
+    individual_runs = frame[frame["run"] != "aggregated"]
+    decisions = individual_runs.get(
+        "passed_alt_test_train", pd.Series(dtype=object)
+    ).dropna()
+    return int(decisions.eq(True).sum()), len(decisions)
 
 
 def _render_per_run_alt_test(
@@ -1040,7 +1209,9 @@ def _render_per_run_alt_test(
         st.write(f"**Run {run_id}**")
         p_values_train = run_row.get("p_values_train", [])
         avg_adv_prob = run_row.get("avg_adv_prob_train", 0)
-        if p_values_train:
+        if isinstance(p_values_train, (list, tuple, np.ndarray)) and len(
+            p_values_train
+        ):
             st.table(
                 pd.DataFrame(
                     _build_alt_test_rows(
@@ -1058,6 +1229,29 @@ def _render_per_run_alt_test(
         st.write(
             f"Average {comparison_entity_name} Advantage (rho): {_format_metric(run_row.get('avg_adv_prob_train'))}"
         )
+        decision = run_row.get("passed_alt_test_train")
+        st.write(
+            "Result: "
+            + (
+                "Inconclusive"
+                if pd.isna(decision)
+                else "Passed" if decision else "Did not pass"
+            )
+        )
+        if "ipw_details" in result:
+            comparisons = result["ipw_details"][run_id]["comparisons"]
+            st.table(
+                pd.DataFrame(comparisons)[
+                    [
+                        "excluded_annotator",
+                        "effective_n",
+                        "class_counts",
+                        "missing_reference_classes",
+                        "rho_f",
+                        "rho_h",
+                    ]
+                ]
+            )
 
 
 def _compute_classical_krippendorff_alpha(
@@ -1490,6 +1684,7 @@ def _render_krippendorff_results(
             continue
 
         agg_metrics = result["aggregated_metrics"]
+        inconclusive_runs = _krippendorff_inconclusive_runs(result)
         row = {
             "Mapping": mapping["name"],
             "Rows used": len(result["prepared"].analysis_data),
@@ -1497,10 +1692,18 @@ def _render_krippendorff_results(
             f"{comparison_entity_name} alpha": _format_metric(
                 agg_metrics.get("alpha_model_trios_mean")
             ),
+            "Maximum model alpha": _format_metric(
+                agg_metrics.get("maximum_alpha_model_trios_mean")
+            ),
             "Status": (
-                "Non-inferior"
-                if agg_metrics.get("n_non_inferior", 0) == agg_metrics.get("n_runs", 0)
-                else "See details"
+                "Inconclusive CI"
+                if inconclusive_runs
+                else (
+                    "Non-inferior"
+                    if agg_metrics.get("n_non_inferior", 0)
+                    == agg_metrics.get("n_runs", 0)
+                    else "See details"
+                )
             ),
         }
         if use_mapping_kripp_level_of_measurement:
@@ -1544,6 +1747,10 @@ def _render_krippendorff_results(
         st.write(
             f"**{comparison_entity_name} trios alpha**: {_format_metric(agg_metrics.get('alpha_model_trios_mean'))} +/- {_format_metric(agg_metrics.get('alpha_model_trios_std'))}"
         )
+        st.caption(
+            "Maximum replacement alpha on these observed human labels: "
+            f"{_format_metric(agg_metrics.get('maximum_alpha_model_trios_mean'))} (in-sample ceiling)."
+        )
         st.write(
             f"**Delta = {comparison_entity_name} - human**: {_format_signed_metric(agg_metrics.get('difference_mean'))} +/- {_format_metric(agg_metrics.get('difference_std'))}"
         )
@@ -1554,7 +1761,14 @@ def _render_krippendorff_results(
             f"**Non-inferiority demonstrated in {agg_metrics.get('n_non_inferior', 0)}/{n_runs} runs**"
         )
 
-        if agg_metrics.get("n_non_inferior", 0) == n_runs:
+        inconclusive_runs = _krippendorff_inconclusive_runs(result)
+        if inconclusive_runs:
+            st.warning(
+                f"{inconclusive_runs}/{n_runs} runs have undefined confidence intervals. "
+                "Those runs are inconclusive, not evidence of inferiority. "
+                "This can occur when bootstrap samples contain no class variation."
+            )
+        elif agg_metrics.get("n_non_inferior", 0) == n_runs:
             st.success("Non-inferiority was demonstrated across all runs.")
         elif agg_metrics.get("n_non_inferior", 0) > 0:
             st.warning("Non-inferiority was demonstrated in some runs but not all.")
@@ -1572,6 +1786,18 @@ def _render_krippendorff_results(
                     confidence_level,
                     comparison_entity_name=comparison_entity_name,
                 )
+
+
+def _krippendorff_inconclusive_runs(result: Dict[str, Any]) -> int:
+    scenarios = result["kripp_results"]
+    runs = next(iter(scenarios.values()))["run_results"]
+    return sum(
+        not all(
+            pd.notna(run.get(key)) and np.isfinite(run[key])
+            for key in ("ci_lower", "ci_upper")
+        )
+        for run in runs
+    )
 
 
 def _render_per_run_krippendorff(
@@ -1593,11 +1819,19 @@ def _render_per_run_krippendorff(
                 f"{comparison_entity_name} alpha": _format_metric(
                     run_result["alpha_model_groups"]
                 ),
+                "Maximum model alpha": _format_metric(
+                    run_result.get("maximum_alpha_model_groups")
+                ),
                 "Delta": _format_signed_metric(run_result["difference"]),
                 f"{confidence_level:.0f}% CI": (
                     f"[{_format_metric(run_result['ci_lower'])}, {_format_metric(run_result['ci_upper'])}]"
                 ),
-                "Non-inferior": run_result["non_inferiority_demonstrated"],
+                "Non-inferior": (
+                    run_result["non_inferiority_demonstrated"]
+                    if np.isfinite(run_result["ci_lower"])
+                    and np.isfinite(run_result["ci_upper"])
+                    else "Inconclusive"
+                ),
             }
         )
 
@@ -1614,10 +1848,13 @@ def _build_per_class_rows(
             continue
 
         class_metrics = per_class_metrics[label]["model"]
-        tp_count = int(class_metrics["correct_count"])
-        fp_count = int(class_metrics["false_positives"])
+        tp_count = class_metrics["correct_count"]
+        fp_count = class_metrics["false_positives"]
         total_predictions = tp_count + fp_count
-        fp_percentage = fp_count / total_predictions if total_predictions > 0 else 0.0
+        fp_percentage = class_metrics.get(
+            "false_positive_fraction",
+            fp_count / total_predictions if total_predictions > 0 else 0.0,
+        )
         rows.append(
             {
                 "Class": label,
@@ -1637,21 +1874,22 @@ def _build_alt_test_rows(
     alpha_value: float,
     comparison_entity_name: str,
 ) -> List[Dict[str, Any]]:
+    if not isinstance(p_values, (list, tuple, np.ndarray)):
+        return []
+    # Use exactly the same multiple-comparison correction as run_alt_test_general.
+    # rho_h is NOT 1-rho_f: the backend counts ties as wins for both parties.
+    # The summary wrapper does not expose individual rho values, so do not invent them.
+    rejections = benjamini_yekutieli_correction(p_values, alpha=alpha_value)
     rows = []
     for index, annotator in enumerate(annotators):
         if index >= len(p_values):
             continue
         p_value = p_values[index]
-        reject_h0 = p_value < alpha_value if not pd.isna(p_value) else False
         rows.append(
             {
                 "Annotator": annotator,
                 "p-value": _format_metric(p_value),
-                "RejectH0?": reject_h0,
-                f"rho_f ({comparison_entity_name} advantage)": _format_metric(
-                    avg_adv_prob
-                ),
-                "rho_h (Human advantage)": _format_metric(1 - avg_adv_prob),
+                "RejectH0? (BY corrected)": rejections[index],
             }
         )
     return rows

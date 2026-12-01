@@ -18,6 +18,7 @@ It provides an end-to-end workflow that combines **manual coding**, **automated 
 - [Data requirements](#data-requirements)
 - [Running without installation](#running-without-installation)
 - [Run Locally (Full Control)](#run-locally-full-control)
+- [Model selection and cost estimates](#model-selection-and-cost-estimates)
 - [Usage](#usage)
 - [Project Structure](#project-structure)
 - [Cite / References](#cite--references)
@@ -51,7 +52,7 @@ You can choose between:
   - Run classification scenarios on your labeled subset  
   - Measure agreement between model and human coders  
 
-- **Step-by-Step Notebooks** (Google Colab):  
+- **Step-by-Step Notebooks** (Google Colab or local Jupyter):
   - Guides you through the same workflow in code cells  
   - Requires minimal coding knowledge—each step is clearly explained  
   - Ideal if you prefer more control, customization, or wish to inspect intermediate results 
@@ -117,21 +118,27 @@ If you prefer to run the analysis directly on your machine, follow these install
 git clone https://github.com/OlivierLClerc/qualitative_analysis_project.git
 cd qualitative_analysis_project
 ```
-2. Create a Virtual Environment
+2. Create and activate a virtual environment:
 
 ```bash
-conda create -n qualitative_analysis python=3.10
-conda activate qualitative_analysis
+conda create -n qualitative-analysis python=3.10
+conda activate qualitative-analysis
 ```
 
-3. Install the required packages:
+3. Install the dependencies, the project itself, and a Jupyter kernel:
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps
+python -m pip install ipykernel jupyterlab
+python -m ipykernel install --user --name qualitative-analysis --display-name "Python (qualitative-analysis)"
 ```
+
+The editable project installation is required for imports such as `from qualitative_analysis import ...` to work from a notebook.
+
 4. Set up your API credentials.
 
-Copy or rename `.env.example` to `.env`. Populate it with your LLM credentials (OpenAI, Azure, or Together keys and endpoints).
+Copy or rename `.env.example` to `.env`. Populate it with the credentials for the providers you intend to use.
 
 Example:
 
@@ -139,16 +146,36 @@ Example:
 # OpenAI
 OPENAI_API_KEY=your_openai_key_here
 
+# Anthropic
+ANTHROPIC_API_KEY=your_anthropic_key_here
+
+# OpenRouter
+OPENROUTER_API_KEY=your_openrouter_key_here
+
 # Azure environment variables
 AZURE_API_KEY=your_azure_api_key_here
 AZURE_OPENAI_ENDPOINT=your_azure_endpoint_here
 AZURE_API_VERSION=your_azure_api_version_here
 
 # Together AI Configuration
-TOGETHERAI_API_KEY=your_togetherai_api_key_here
+TOGETHER_API_KEY=your_together_key_here
 ```
 
-5. Run the apps or notebooks
+5. Run an app or a notebook.
+
+For a local notebook, start Jupyter from the repository root:
+
+```bash
+jupyter lab
+```
+
+Open a file from `notebooks/` and select **Python (qualitative-analysis)** as its kernel. In VS Code, open the notebook directly and select the same kernel from the kernel picker. The first notebook setup cell works when the notebook starts either in the repository root or in the `notebooks/` directory.
+
+## Model selection and cost estimates
+
+The Streamlit app suggests current OpenAI and Anthropic models, including their OpenRouter IDs. Select **Enter a custom model ID...** to use a newly released model that is not yet in the suggested list. In notebook scenarios, set `provider_llm1`/`provider_llm2` and enter the exact provider model ID in `model_name_llm1`/`model_name_llm2`. OpenRouter IDs use the `provider/model-name` form.
+
+Displayed costs are estimates based on input and output token counts. Direct-provider models use the standard per-million-token rates in `qualitative_analysis/config.py`; OpenRouter rates are obtained from its public model catalog when available and fall back to the local table while offline. Exact bills can differ because the estimate does not include cached-token discounts, batch rates, tools, temporary promotions, taxes, or long-context pricing tiers.
 
 ## Usage
 
@@ -163,6 +190,41 @@ To run the LLM4Humanities app, use:
 ```bash
 streamlit run app.py
 ```
+
+### Notebook-style experiments in the app
+
+After Steps 1–5, choose **Notebook scenarios** under **Execution workflow**.
+This uses the same `run_scenarios` backend as the joint-call notebooks.
+
+- In Step 4, configure one evaluation mapping per dimension, its allowed labels,
+  κ weighting and Krippendorff measurement level. Optionally configure a gate
+  such as Clarity = 0 making the secondary outputs null.
+- Load additional `.txt`/`.md` codebooks and add named configurations to the
+  scenarios JSON list. Each can have its own model, temperature, `n_runs` and
+  `n_completions`. Models use the provider configured in Step 5; OpenRouter can
+  route to multiple model vendors with one key.
+- Optionally upload a separate consensus-GT dataset and map each GT column.
+  Evaluate the human panel and external GT separately, or select GT-only
+  evaluation. ALT requires three human annotators and is not run on single GT.
+- Optional `max_iterations > 1` enables prompt refinement with `refiner_model`.
+  Refinement uses the primary dimension; external GT rows never supply examples
+  to the refiner. With external GT, prompt selection during refinement uses the
+  development data, not the external scores.
+- Inspect each scenario/iteration/dataset separately. ALT reports per-run
+  decisions and pass fractions; its p-values are not averaged. The imbalance-aware
+  ALT option is available separately. Classification counts and scores are means
+  over runs, not metrics recomputed on pooled repeated rows.
+- Download timestamped results, raw calls and resumable checkpoints. Checkpoints
+  resume at completed-scenario boundaries; an interrupted scenario is rerun.
+  Files contain your input text/model responses, so treat them as research data.
+- Step 8 freezes the selected evaluated prompt for one full-dataset run. Its
+  configured completion voting remains enabled; prompt refinement is disabled.
+
+The simpler **Single configuration** workflow also supports completion voting,
+strict label checks and raw-response exports. Missing human labels and accents
+are preserved by default. Split-dimension, reasoning→judge, and permissive Clarity
+screening experiments remain in their dedicated notebooks; they are not exposed
+by the joint-call scenario interface.
 
 ## Project Structure
 

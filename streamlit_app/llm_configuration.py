@@ -23,7 +23,10 @@ from typing import Any, Optional, Sequence
 
 from qualitative_analysis import get_llm_client
 import qualitative_analysis.config as config
-from streamlit_app.field_constraints import render_field_constraints_editor
+from qualitative_analysis.cost_estimation import get_model_pricing
+
+
+CUSTOM_MODEL_OPTION = "Enter a custom model ID..."
 
 
 def _sync_choice_widget_state(
@@ -70,6 +73,51 @@ def _sync_number_widget_state(
         numeric_value = max_value
 
     st.session_state[widget_key] = numeric_value
+
+
+def _select_curated_or_custom_model(
+    *,
+    app_instance: Any,
+    provider: str,
+    model_key: str,
+    model_options: Sequence[str],
+    step_number: int,
+    custom_placeholder: str,
+) -> Optional[str]:
+    """Render curated choices while retaining support for every model ID."""
+    options = [*model_options, CUSTOM_MODEL_OPTION]
+    current_model = getattr(app_instance, "selected_model", None)
+    current_provider = getattr(app_instance, "selected_provider", None)
+    use_current_custom = (
+        isinstance(current_model, str)
+        and bool(current_model.strip())
+        and current_model not in model_options
+        and current_provider == provider
+    )
+    default_value = CUSTOM_MODEL_OPTION if use_current_custom else options[0]
+    if isinstance(current_model, str) and current_model in model_options:
+        default_value = current_model
+
+    _sync_choice_widget_state(
+        widget_key=model_key,
+        valid_options=options,
+        default_value=default_value,
+    )
+    selected = st.selectbox("Select Model:", options, key=model_key)
+    if selected != CUSTOM_MODEL_OPTION:
+        return selected
+
+    custom_model = st.text_input(
+        "Custom model ID:",
+        value=current_model if use_current_custom else "",
+        placeholder=custom_placeholder,
+        key=f"custom_model_input_{provider}_step{step_number}",
+        help="Use the exact model ID published by the provider.",
+    ).strip()
+    if not custom_model:
+        st.warning("Enter a model ID to continue.")
+        return None
+    return custom_model
 
 
 def configure_llm(
@@ -208,78 +256,57 @@ def configure_llm(
             return None
 
         # Select model - make keys unique based on step number
-        model_key = f"llm_model_select_step{step_number}"
+        model_key = f"llm_model_select_{internal_provider}_step{step_number}"
 
         if selected_provider_display == "OpenRouter":
-            # For OpenRouter, use text input to allow any model name
             st.markdown(
                 """
                 **OpenRouter Model Selection**
-                
-                Enter the full model name in the format `provider/model-name`. 
-                Visit [OpenRouter Models](https://openrouter.ai/models) to see all available models.
+
+                Choose a suggested model or enter any current ID in
+                `provider/model-name` format. Visit [OpenRouter Models](https://openrouter.ai/models)
+                for the live catalog.
                 """
             )
-
-            current_selected_model = st.session_state.get("selected_model")
-            default_openrouter_model = (
-                current_selected_model
-                if isinstance(current_selected_model, str)
-                and current_selected_model.strip()
-                else "anthropic/claude-3.5-sonnet"
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=config.PROVIDER_MODELS[internal_provider],
+                step_number=step_number,
+                custom_placeholder="anthropic/claude-sonnet-5",
             )
-
-            chosen_model = st.text_input(
-                "Enter OpenRouter Model Name:",
-                value=default_openrouter_model,
-                placeholder="anthropic/claude-3.5-sonnet",
-                key=f"openrouter_model_input_step{step_number}",
-                help="Format: provider/model-name (e.g., anthropic/claude-3.5-sonnet)",
-            )
-            chosen_model = chosen_model.strip()
-
             if not chosen_model:
-                st.warning("Please enter a model name to continue.")
                 return None
-
             if "/" not in chosen_model:
                 st.warning(
-                    "Model name should be in format 'provider/model-name' (e.g., 'anthropic/claude-3.5-sonnet')"
+                    "OpenRouter model IDs must use provider/model-name format "
+                    "(for example, anthropic/claude-sonnet-5)."
                 )
                 return None
 
         elif selected_provider_display == "OpenAI":
-            model_options = ["gpt-4o", "gpt-4o-mini"]
-            _sync_choice_widget_state(
-                widget_key=model_key,
-                valid_options=model_options,
-                default_value=(
-                    app_instance.selected_model
-                    if app_instance.selected_model in model_options
-                    else model_options[0]
-                ),
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=config.PROVIDER_MODELS[internal_provider],
+                step_number=step_number,
+                custom_placeholder="gpt-5.6-luna",
             )
-            chosen_model = st.selectbox(
-                "Select Model:",
-                model_options,
-                key=model_key,
-            )
+            if not chosen_model:
+                return None
         elif selected_provider_display == "Anthropic":
-            model_options = ["claude-3-7-sonnet-20250219", "claude-3-5-haiku-20241022"]
-            _sync_choice_widget_state(
-                widget_key=model_key,
-                valid_options=model_options,
-                default_value=(
-                    app_instance.selected_model
-                    if app_instance.selected_model in model_options
-                    else model_options[0]
-                ),
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=config.PROVIDER_MODELS[internal_provider],
+                step_number=step_number,
+                custom_placeholder="claude-sonnet-5",
             )
-            chosen_model = st.selectbox(
-                "Select Model:",
-                model_options,
-                key=model_key,
-            )
+            if not chosen_model:
+                return None
 
         elif selected_provider_display == "Gemini":
             model_options = [
@@ -287,24 +314,21 @@ def configure_llm(
                 "gemini-2.5-flash",
                 "gemini-2.5-pro",
             ]
-            _sync_choice_widget_state(
-                widget_key=model_key,
-                valid_options=model_options,
-                default_value=(
-                    app_instance.selected_model
-                    if app_instance.selected_model in model_options
-                    else model_options[0]
-                ),
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=model_options,
+                step_number=step_number,
+                custom_placeholder="gemini-model-id",
             )
-            chosen_model = st.selectbox(
-                "Select Model:",
-                model_options,
-                key=model_key,
-            )
+            if not chosen_model:
+                return None
             # System instruction
             system_instruction = st.text_area(
                 "System instruction (optional)",
-                value="You are a strict and precise annotator who avoids any unnecessary leniency.",
+                value=getattr(app_instance, "gemini_system_instruction", None)
+                or "You are a strict and precise annotator who avoids any unnecessary leniency.",
                 key=f"gemini_system_instruction_step{step_number}",
                 help="High-level instructions: behavior you want Gemini to follow.",
             )
@@ -386,38 +410,46 @@ def configure_llm(
 
             app_instance.gemini_system_instruction = system_instruction
             app_instance.gemini_thinking_credits = thinking_credits
+            if chosen_model not in model_options:
+                st.caption(
+                    "For a custom Gemini model, check that it supports the selected thinking budget and structured-output schema."
+                )
 
         elif selected_provider_display == "Together":
             model_options = ["gpt-neoxt-chat-20B"]
-            _sync_choice_widget_state(
-                widget_key=model_key,
-                valid_options=model_options,
-                default_value=(
-                    app_instance.selected_model
-                    if app_instance.selected_model in model_options
-                    else model_options[0]
-                ),
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=model_options,
+                step_number=step_number,
+                custom_placeholder="organization/model-id",
             )
-            chosen_model = st.selectbox(
-                "Select Model:",
-                model_options,
-                key=model_key,
-            )
+            if not chosen_model:
+                return None
         else:  # Azure
-            model_options = ["gpt-4o", "gpt-4o-mini"]
-            _sync_choice_widget_state(
-                widget_key=model_key,
-                valid_options=model_options,
-                default_value=(
-                    app_instance.selected_model
-                    if app_instance.selected_model in model_options
-                    else model_options[0]
-                ),
+            chosen_model = _select_curated_or_custom_model(
+                app_instance=app_instance,
+                provider=internal_provider,
+                model_key=model_key,
+                model_options=["gpt-4o", "gpt-4o-mini"],
+                step_number=step_number,
+                custom_placeholder="your-azure-deployment-name",
             )
-            chosen_model = st.selectbox(
-                "Select Model:",
-                model_options,
-                key=model_key,
+            if not chosen_model:
+                return None
+
+        pricing = get_model_pricing(chosen_model, provider=internal_provider)
+        if pricing is not None:
+            st.caption(
+                "Estimated standard token price: "
+                f"${pricing['prompt']:g}/M input and "
+                f"${pricing['completion']:g}/M output tokens."
+            )
+        else:
+            st.caption(
+                "No exact price is currently available for this model; run-cost "
+                "estimates will use the documented generic fallback."
             )
 
     # Advanced Settings: temperature and max tokens
@@ -427,22 +459,34 @@ def configure_llm(
             min_value=0.0,
             max_value=2.0,
             step=0.1,
-            value=0.0,
+            value=float(
+                st.session_state.get(
+                    "temperature", getattr(app_instance, "temperature", 0.0)
+                )
+            ),
+            key=f"temperature_step{step_number}",
             help="Controls how deterministic the model is: low temperature (< 0.3) gives stable, predictable outputs, while high temperature (> 0.7) produces more creative and varied responses.  \n**For annotation tasks, low temperature is recommended.**",
         )
         max_tokens = st.number_input(
             "Maximum tokens limit",
             min_value=20,
             step=40,
-            value=500,
+            value=int(
+                st.session_state.get(
+                    "max_tokens", getattr(app_instance, "max_tokens", 5000)
+                )
+            ),
+            key=f"max_tokens_step{step_number}",
             help="Sets the **maximum number of tokens the model can use for one response**. This includes both internal thinking tokens (when used) and the final visible output. If the limit is too low, the model may stop early, shorten its answer, or produce errors.  \nFor **gemini-2.5-pro**, a max_token value of about **2,500** is recommended to ensure enough space for both internal thinking and output.",
         )
-        if selected_provider_display == "Gemini":
-            st.markdown("---")
-            render_field_constraints_editor(app_instance, step_number)
 
     app_instance.selected_model = chosen_model
+    app_instance.selected_provider = internal_provider
+    st.session_state["selected_model"] = chosen_model
+    st.session_state["selected_provider"] = internal_provider
     app_instance.temperature = temperature
     app_instance.max_tokens = max_tokens
+    st.session_state["temperature"] = temperature
+    st.session_state["max_tokens"] = max_tokens
 
     return app_instance.llm_client

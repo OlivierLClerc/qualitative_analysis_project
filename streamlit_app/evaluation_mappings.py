@@ -4,7 +4,8 @@ Utilities for configuring and preparing multi-dimension evaluation mappings.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import re
 import uuid
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, TypedDict
@@ -31,6 +32,7 @@ class EvaluationMapping(TypedDict, total=False):
     annotation_columns: List[str]
     kappa_weights: Optional[str]
     kripp_level_of_measurement: str
+    allowed_labels: List[Any]
 
 
 @dataclass
@@ -39,6 +41,9 @@ class PreparedEvaluationData:
     analysis_data: pd.DataFrame
     labels: List[Any]
     warnings: List[str]
+    input_row_count: int = 0
+    missing_prediction_count: int = 0
+    invalid_label_counts: Dict[str, int] = field(default_factory=dict)
 
 
 def clear_evaluation_result_cache(session_state: Any, prefix: str = "") -> None:
@@ -86,6 +91,7 @@ def create_default_mapping(
     index: int = 0,
     legacy_label_column: Optional[str] = None,
     legacy_label_type: Optional[str] = None,
+    allowed_labels: Optional[Sequence[Any]] = None,
 ) -> EvaluationMapping:
     llm_field: str = _select_default_llm_field(
         selected_fields=selected_fields,
@@ -104,6 +110,7 @@ def create_default_mapping(
         "annotation_columns": list(annotation_columns),
         "kappa_weights": None,
         "kripp_level_of_measurement": default_kripp_level_for_label_type(label_type),
+        "allowed_labels": list(allowed_labels or []),
     }
 
 
@@ -202,6 +209,7 @@ def sanitize_evaluation_mappings(
                 "annotation_columns": annotation_columns_for_mapping,
                 "kappa_weights": kappa_weights,
                 "kripp_level_of_measurement": kripp_level_of_measurement,
+                "allowed_labels": list(raw_mapping.get("allowed_labels") or []),
             }
         )
 
@@ -283,11 +291,22 @@ def prepare_evaluation_data(
         )
 
     if mapping["llm_field"] != "ModelPrediction":
-        analysis_data = analysis_data.rename(
-            columns={mapping["llm_field"]: "ModelPrediction"}
-        )
+        # Notebook exports may already contain the primary ModelPrediction.
+        # Assign the selected dimension explicitly instead of creating duplicates.
+        analysis_data["ModelPrediction"] = analysis_data[mapping["llm_field"]]
 
     essential_columns = ["ModelPrediction"] + mapping["human_columns"]
+    configured_labels = list(mapping.get("allowed_labels") or [])
+    if configured_labels:
+        normalized_labels, label_warnings = _coerce_series(
+            pd.Series(configured_labels), mapping["label_type"], "allowed_labels"
+        )
+        if normalized_labels.isna().any():
+            raise ValueError(
+                "Allowed labels must be non-missing values of the configured label type."
+            )
+        configured_labels = list(dict.fromkeys(normalized_labels.tolist()))
+    invalid_label_counts = {}
     for column in essential_columns:
         coerced_series, column_warnings = _coerce_series(
             analysis_data[column],
@@ -296,11 +315,29 @@ def prepare_evaluation_data(
         )
         analysis_data[column] = coerced_series
         warnings.extend(column_warnings)
+        if configured_labels:
+            invalid = coerced_series.notna() & ~coerced_series.isin(configured_labels)
+            invalid_label_counts[column] = int(invalid.sum())
+            if invalid.any():
+                analysis_data.loc[invalid, column] = pd.NA
+                warnings.append(
+                    f"Column `{column}` had {int(invalid.sum())} out-of-range label(s); "
+                    f"allowed labels are {configured_labels}. These values are treated as missing."
+                )
+
+    missing_prediction_count = int(analysis_data["ModelPrediction"].isna().sum())
+    if missing_prediction_count:
+        warnings.append(
+            f"{missing_prediction_count}/{len(results_df)} predictions are missing or invalid for this mapping; "
+            "agreement metrics exclude them and must be interpreted with this coverage in mind."
+        )
 
     if encode_text_for_krippendorff and mapping["label_type"] == "Text":
         analysis_data[essential_columns] = _encode_text_columns_for_krippendorff(
-            analysis_data[essential_columns]
+            analysis_data[essential_columns], labels=configured_labels or None
         )
+        if configured_labels:
+            configured_labels = list(range(len(configured_labels)))
 
     if row_filter == "complete":
         analysis_data = analysis_data.dropna(subset=essential_columns)
@@ -311,9 +348,19 @@ def prepare_evaluation_data(
             & (valid_human_count >= minimum_human_annotations)
         ]
 
-    labels = _extract_sorted_labels(analysis_data, essential_columns)
+    labels = configured_labels or _extract_sorted_labels(
+        analysis_data, essential_columns
+    )
 
-    return PreparedEvaluationData(mapping, analysis_data, labels, warnings)
+    return PreparedEvaluationData(
+        mapping,
+        analysis_data,
+        labels,
+        warnings,
+        len(results_df),
+        missing_prediction_count,
+        invalid_label_counts,
+    )
 
 
 def _normalize_missing_value(value: Any) -> Any:
@@ -344,8 +391,10 @@ def _extract_numeric_value(value: Any, target_type: str) -> Any:
         normalized = int(normalized)
 
     if isinstance(normalized, (int, float)):
+        if not math.isfinite(normalized):
+            return pd.NA
         if target_type == "Integer":
-            return int(normalized)
+            return int(normalized) if float(normalized).is_integer() else pd.NA
         return float(normalized)
 
     text_value = str(normalized).replace(",", ".")
@@ -355,7 +404,7 @@ def _extract_numeric_value(value: Any, target_type: str) -> Any:
 
     numeric_value = float(match.group(0))
     if target_type == "Integer":
-        return int(numeric_value)
+        return int(numeric_value) if numeric_value.is_integer() else pd.NA
     return numeric_value
 
 
@@ -405,9 +454,11 @@ def _extract_sorted_labels(
         return sorted(unique_values, key=str)
 
 
-def _encode_text_columns_for_krippendorff(df: pd.DataFrame) -> pd.DataFrame:
+def _encode_text_columns_for_krippendorff(
+    df: pd.DataFrame, labels: Optional[Sequence[str]] = None
+) -> pd.DataFrame:
     encoded = df.copy()
-    unique_labels: List[str] = []
+    unique_labels: List[str] = list(labels or [])
     for column in encoded.columns:
         values = [
             value

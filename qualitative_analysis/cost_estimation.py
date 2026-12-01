@@ -1,9 +1,9 @@
 """
 cost_estimation.py
 
-This module calculates the cost of OpenAI API usage based on token consumption
-for different models. It uses predefined model pricing data to compute the
-total cost of API calls.
+This module estimates hosted-model API cost from token consumption. Direct
+provider rates use the local pricing registry, while OpenRouter rates are read
+from its public model catalog when available.
 
 Dependencies:
     - qualitative_analysis.config
@@ -13,12 +13,23 @@ Classes:
     - UsageProtocol: Protocol to define the structure of the 'usage' object.
 
 Functions:
+    - get_model_pricing(model: str, provider: Optional[str] = None):
+        Resolves direct-provider or live OpenRouter token rates.
     - openai_api_calculate_cost(usage: UsageProtocol, model: str = "gpt-4o") -> float:
         Calculates the total API usage cost in USD based on prompt and completion tokens.
 """
 
+import json
+from functools import lru_cache
+from typing import Dict, Optional, Protocol
+from urllib.request import Request, urlopen
+import warnings
+
 from qualitative_analysis.config import MODEL_PRICES
-from typing import Protocol
+
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+_WARNED_UNKNOWN_MODELS: set[str] = set()
 
 
 class UsageProtocol(Protocol):
@@ -32,7 +43,76 @@ class UsageProtocol(Protocol):
     total_tokens: int
 
 
-def openai_api_calculate_cost(usage: UsageProtocol, model: str = "gpt-4o") -> float:
+@lru_cache(maxsize=1)
+def _get_openrouter_prices() -> Dict[str, Dict[str, float]]:
+    """Return OpenRouter rates in USD per million tokens.
+
+    OpenRouter publishes prices as USD per token. A failed request is converted
+    to an empty cached result so an offline run does not retry the network for
+    every completion.
+    """
+    request = Request(
+        OPENROUTER_MODELS_URL,
+        headers={"User-Agent": "LLM4Humanities-cost-estimator/1.0"},
+    )
+    try:
+        with urlopen(request, timeout=5) as response:
+            payload = json.load(response)
+    except (OSError, ValueError):
+        return {}
+
+    prices: Dict[str, Dict[str, float]] = {}
+    if not isinstance(payload, dict):
+        return prices
+    for model_data in payload.get("data") or []:
+        if not isinstance(model_data, dict):
+            continue
+        model_id = model_data.get("id")
+        pricing = model_data.get("pricing") or {}
+        if not model_id:
+            continue
+        try:
+            prompt = float(pricing["prompt"]) * 1_000_000
+            completion = float(pricing["completion"]) * 1_000_000
+        except (KeyError, TypeError, ValueError):
+            continue
+        if prompt >= 0 and completion >= 0:
+            prices[model_id] = {"prompt": prompt, "completion": completion}
+    return prices
+
+
+def clear_openrouter_pricing_cache() -> None:
+    """Clear the live OpenRouter price cache (primarily useful in tests)."""
+    _get_openrouter_prices.cache_clear()
+
+
+def get_model_pricing(
+    model: str, provider: Optional[str] = None
+) -> Optional[Dict[str, float]]:
+    """Resolve standard input/output rates for a model.
+
+    OpenRouter is detected either from ``provider`` or from its
+    ``provider/model`` identifier format. Live catalog data takes precedence;
+    local entries remain available as an offline fallback.
+    """
+    normalized_provider = (provider or "").strip().lower()
+    is_openrouter_model = normalized_provider == "openrouter" or (
+        not normalized_provider and "/" in model
+    )
+    if is_openrouter_model:
+        live_pricing = _get_openrouter_prices().get(model)
+        if live_pricing is not None:
+            return live_pricing.copy()
+
+    configured_pricing = MODEL_PRICES.get(model)
+    return configured_pricing.copy() if configured_pricing is not None else None
+
+
+def openai_api_calculate_cost(
+    usage: UsageProtocol,
+    model: str = "gpt-4o",
+    provider: Optional[str] = None,
+) -> float:
     """
     Calculate the cost of API usage based on token consumption.
 
@@ -41,8 +121,9 @@ def openai_api_calculate_cost(usage: UsageProtocol, model: str = "gpt-4o") -> fl
             - prompt_tokens (int): Number of tokens used in the prompt.
             - completion_tokens (int): Number of tokens used in the completion.
             - total_tokens (int): Total tokens used (prompt + completion).
-        model (str): The model name (default: "gpt-4o"). If not found in `MODEL_PRICES`,
-                    uses a default estimate.
+        model (str): The model name (default: "gpt-4o").
+        provider (str, optional): Provider name. Supplying ``"openrouter"``
+            enables live OpenRouter pricing even for unusual identifiers.
 
     Returns:
         float: The total API usage cost in USD, rounded to 6 decimal places.
@@ -59,22 +140,24 @@ def openai_api_calculate_cost(usage: UsageProtocol, model: str = "gpt-4o") -> fl
         0.0075
 
     Notes:
-        - For known models, uses exact pricing from `MODEL_PRICES` dictionary.
-        - For unknown models, uses a generic estimate of $1 per 1M tokens.
-        - Supports dynamic model usage without requiring pre-configuration.
+        - Direct-provider prices are standard rates from ``MODEL_PRICES``.
+        - OpenRouter prices are refreshed from its public catalog, with static
+          values used when the catalog cannot be reached.
+        - Cached inputs, batches, tools, promotions, long-context tiers, taxes,
+          and provider-specific surcharges are not included.
+        - Unknown models retain the legacy generic estimate of $1 per 1M tokens.
     """
-    pricing = MODEL_PRICES.get(model)
+    pricing = get_model_pricing(model, provider=provider)
     if not pricing:
-        # Handle unknown models gracefully with a generic estimate
-        # Using $1 per 1M tokens as a reasonable default for cost estimation
-        default_cost_per_1k_tokens = 0.001  # $1 per 1M tokens = $0.001 per 1K tokens
-        estimated_cost = round(
-            usage.total_tokens * default_cost_per_1k_tokens / 1000, 6
-        )
-        # Optional: Print warning for debugging (can be removed if too verbose)
-        print(
-            f"Warning: No pricing data for model '{model}'. Using default estimate of ${estimated_cost:.6f}"
-        )
+        estimated_cost = round(usage.total_tokens / 1_000_000, 6)
+        if model not in _WARNED_UNKNOWN_MODELS:
+            warnings.warn(
+                f"No pricing data is available for model {model!r}; using the "
+                "$1 per million total-token fallback.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _WARNED_UNKNOWN_MODELS.add(model)
 
         return estimated_cost
 

@@ -5,12 +5,18 @@ Module for handling analysis functionality in the Streamlit app.
 import streamlit as st
 import pandas as pd
 import io
+import json
+import math
+from datetime import datetime
 from typing import Any, Optional, Sequence, Tuple
 
 from qualitative_analysis import (
     parse_llm_response,
     openai_api_calculate_cost,
+    clean_and_normalize,
+    sanitize_dataframe,
 )
+from qualitative_analysis.notebooks_functions import majority_vote
 
 from streamlit_app.prompt_construction import (
     build_data_format_description,
@@ -54,9 +60,227 @@ def format_value_for_prompt(value: Any) -> Any:
     Returns:
         Formatted value as string or original value
     """
+    if pd.isna(value):
+        return ""
     if isinstance(value, float) and value.is_integer():
         return int(value)
     return value
+
+
+def _request_options(app_instance: Any) -> dict:
+    """Pass the UI settings explicitly: provider clients do not all read the app."""
+    return {
+        "temperature": getattr(app_instance, "temperature", 0.0),
+        "max_tokens": getattr(app_instance, "max_tokens", 5000),
+    }
+
+
+def _label_fields(app_instance: Any) -> list:
+    mappings = getattr(app_instance, "evaluation_mappings", []) or []
+    fields = [mapping["llm_field"] for mapping in mappings]
+    fields += [
+        field
+        for field, values in (getattr(app_instance, "field_enums", {}) or {}).items()
+        if values
+    ]
+    fields += [
+        field
+        for field, kind in (getattr(app_instance, "field_types", {}) or {}).items()
+        if kind in {"number", "integer", "boolean"}
+    ]
+    primary = getattr(app_instance, "primary_label_field", None)
+    if primary:
+        fields.append(primary)
+    legacy = getattr(app_instance, "label_column", None)
+    if legacy:
+        fields.append(legacy)
+    return list(
+        dict.fromkeys(
+            field for field in fields if field in app_instance.selected_fields
+        )
+    )
+
+
+def _same_label(left: Any, right: Any) -> bool:
+    if str(left).strip() == str(right).strip():
+        return True
+    try:
+        return float(left) == float(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _apply_label_gate(parsed: dict, app_instance: Any) -> set:
+    primary = getattr(app_instance, "primary_label_field", None)
+    nulled = set()
+    for value, fields in (
+        getattr(app_instance, "null_fields_when_primary", {}) or {}
+    ).items():
+        if (
+            primary
+            and parsed.get(primary) is not None
+            and _same_label(parsed[primary], value)
+        ):
+            for field in fields:
+                parsed[field] = None
+                nulled.add(field)
+    return nulled
+
+
+def _validate_response(parsed: dict, app_instance: Any) -> dict:
+    """Validate exact labels rather than extracting arbitrary digits from prose."""
+    parsed = dict(parsed)
+    if not parsed or all(value is None for value in parsed.values()):
+        raise ValueError("The response contains no requested fields.")
+    gated = _apply_label_gate(parsed, app_instance)
+    types = dict(getattr(app_instance, "field_types", {}) or {})
+    for mapping in getattr(app_instance, "evaluation_mappings", []) or []:
+        types[mapping["llm_field"]] = {
+            "Integer": "integer",
+            "Float": "number",
+            "Text": "string",
+        }.get(mapping["label_type"], "string")
+    enums = getattr(app_instance, "field_enums", {}) or {}
+    for field in app_instance.selected_fields:
+        value = parsed.get(field)
+        if field in gated:
+            continue
+        if value is None:
+            raise ValueError(f"Missing required field: {field}.")
+        kind = types.get(field)
+        if kind in {"number", "integer"}:
+            if isinstance(value, bool):
+                raise ValueError(f"{field}: a boolean is not a numeric label.")
+            number = float(value)
+            if not math.isfinite(number) or (
+                kind == "integer" and not number.is_integer()
+            ):
+                raise ValueError(f"{field}: invalid {kind} value {value!r}.")
+            value = int(number) if kind == "integer" else number
+        elif kind == "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"{field}: expected a boolean.")
+        elif kind == "string" and isinstance(value, (dict, list)):
+            raise ValueError(f"{field}: expected a scalar string.")
+        allowed = enums.get(field) or []
+        if allowed:
+            matches = [label for label in allowed if _same_label(value, label)]
+            if not matches:
+                raise ValueError(
+                    f"{field}: {value!r} is outside allowed labels {allowed!r}."
+                )
+            value = matches[0]
+        parsed[field] = value
+    return parsed
+
+
+def _combine_completions(
+    completions: list, app_instance: Any, failed_count: int = 0
+) -> dict:
+    """Vote per label field; retain a supporting explanation, plus all raw answers."""
+    if not completions:
+        raise ValueError("No valid completion was received.")
+    label_fields = _label_fields(app_instance)
+    primary = getattr(app_instance, "primary_label_field", None) or (
+        label_fields[0] if label_fields else None
+    )
+    requested = len(completions) + failed_count
+    if primary:
+        primary_votes = [completion.get(primary) for completion in completions]
+        winner = majority_vote(primary_votes)
+        if winner is None or (
+            failed_count and primary_votes.count(winner) <= requested // 2
+        ):
+            raise ValueError(
+                "No majority of the requested completions survived the failures."
+            )
+        result = dict(
+            next(
+                completion
+                for completion in completions
+                if _same_label(completion.get(primary), winner)
+            )
+        )
+    else:
+        if failed_count:
+            raise ValueError("Cannot form a vote without configured label fields.")
+        result = dict(completions[0])
+    explicit_reasoning = (
+        getattr(app_instance, "reasoning_fields_by_vote_field", {}) or {}
+    )
+    for field in label_fields:
+        # None is an intentional vote for gated dimensions, not an absent completion.
+        values = [completion.get(field) for completion in completions]
+        winner = majority_vote(values)
+        if failed_count and values.count(winner) <= requested // 2:
+            winner = None
+        result[field] = winner
+        reasoning_candidates = [field + "_Reasoning", field + "_reasoning"]
+        if field in explicit_reasoning:
+            reasoning_candidates.append(explicit_reasoning[field])
+        # Pair common dimension-specific reasoning names with their voted label.
+        for suffix in ("Classification", "classification", "Label", "label"):
+            if field.endswith(suffix):
+                prefix = field[: -len(suffix)]
+                reasoning_candidates.extend(
+                    (prefix + "Reasoning", prefix + "reasoning")
+                )
+        for reasoning in reasoning_candidates:
+            if reasoning not in result:
+                continue
+            result[reasoning] = next(
+                (
+                    completion.get(reasoning)
+                    for completion in completions
+                    if _same_label(completion.get(field), winner)
+                    and completion.get(reasoning)
+                ),
+                None,
+            )
+    _apply_label_gate(result, app_instance)
+    return result
+
+
+def _usage_record(usage: Any) -> dict:
+    if isinstance(usage, dict):
+        return usage
+    if hasattr(usage, "model_dump"):
+        return usage.model_dump()
+    if hasattr(usage, "__dict__"):
+        return vars(usage)
+    return {}
+
+
+def _remaining_data(app_instance: Any, previous: pd.DataFrame) -> pd.DataFrame:
+    """Recover unprocessed/failed source rows without relying on result indexes."""
+    original = getattr(app_instance, "original_data", None)
+    if original is None:
+        raise ValueError("Original data is required to identify remaining rows safely.")
+    if not original.index.is_unique:
+        raise ValueError("Source row indexes must be unique.")
+    if "_source_index" not in previous.columns:
+        raise ValueError(
+            "These results lack source row IDs. Re-run Step 6 before annotating remaining data."
+        )
+    succeeded = previous
+    if "annotation_status" in previous.columns:
+        succeeded = previous[previous["annotation_status"] == "ok"]
+    remaining = original.loc[~original.index.isin(succeeded["_source_index"])].copy()
+    selected = app_instance.selected_columns
+    processed = remaining[selected].rename(columns=app_instance.column_renames)
+    for column in getattr(app_instance, "text_columns", []) or []:
+        if column in processed:
+            if getattr(app_instance, "ascii_normalization", False):
+                processed[column] = clean_and_normalize(processed[column])
+            else:
+                processed[column] = processed[column].map(
+                    lambda value: value.strip() if isinstance(value, str) else value
+                )
+    processed = sanitize_dataframe(processed)
+    for column in app_instance.annotation_columns:
+        if column in remaining and column not in processed:
+            processed[column] = remaining[column]
+    return processed
 
 
 def _process_data_with_llm(
@@ -65,262 +289,138 @@ def _process_data_with_llm(
     debug_mode: bool = False,
     run_number: int = 1,
 ) -> Tuple[pd.DataFrame, bool]:
-    """
-    Process a batch of rows with the LLM and return the results.
-
-    This helper is used by `run_analysis` for both Step 6 and Step 8.
-    It iterates over `data_to_process`, builds prompts for each row,
-    calls the LLM, parses the model output into a dictionary, and
-    aggregates everything into a results DataFrame.
-
-    A simple early-stopping mechanism is applied:
-    if more than 20% of the entries cannot be parsed (e.g. truncated
-    output due to insufficient max tokens), the run is stopped early.
-
-    Args:
-        app_instance: The QualitativeAnalysisApp instance.
-        data_to_process: DataFrame containing the rows to process.
-        debug_mode: Whether to show constructed prompts for debugging.
-        run_number: The current run number (used for multi-run analysis).
-
-    Returns:
-        A tuple (results_df, early_stop) where:
-            - results_df: DataFrame with the processed results
-              for the rows that were actually run.
-            - early_stop: True if the run was stopped early because
-              the parse failure rate exceeded 20%, False otherwise.
-    """
+    """Run repeated completions per entry, keeping raw answers and failed rows."""
+    if not data_to_process.index.is_unique:
+        raise ValueError("Source row indexes must be unique.")
+    n_completions = int(getattr(app_instance, "n_completions", 1))
+    if n_completions < 1:
+        raise ValueError("n_completions must be at least one.")
+    if n_completions > 1 and not _label_fields(app_instance):
+        raise ValueError(
+            "Configure label fields (evaluation mappings, numeric types, or allowed values) before requesting completion voting."
+        )
     results = []
     progress_bar = st.progress(0)
     total = len(data_to_process)
-    parse_fail_count = 0
+    failure_count = 0
     early_stop = False
-
-    # Get the data format description from session state or build it
-    data_format_description = st.session_state.get("data_format_description")
-    if not data_format_description:
-        data_format_description = build_data_format_description(
-            app_instance.column_descriptions
+    description = build_data_format_description(app_instance.column_descriptions)
+    st.session_state["data_format_description"] = description
+    for position, (idx, row) in enumerate(data_to_process.iterrows()):
+        combined = row.to_dict()
+        source_data = getattr(app_instance, "original_data", None)
+        if source_data is None:
+            source_data = app_instance.data
+        for column in app_instance.annotation_columns:
+            if (
+                column not in combined
+                and source_data is not None
+                and column in source_data
+                and idx in source_data.index
+            ):
+                combined[column] = source_data.loc[idx, column]
+        combined.update(
+            {
+                "_source_index": idx,
+                "run": run_number,
+                "model": app_instance.selected_model,
+                "provider": getattr(app_instance, "selected_provider", None),
+                "temperature": _request_options(app_instance)["temperature"],
+                "max_tokens": _request_options(app_instance)["max_tokens"],
+                "n_completions": n_completions,
+            }
         )
-        st.session_state["data_format_description"] = data_format_description
-
-    for i, (idx, row) in enumerate(data_to_process.iterrows()):
-        try:
-            # Build the text from the selected (renamed) columns in the original order
-            # Format numeric values as integers if they're whole numbers
-            entry_text_str = ""
-            # Get the list of renamed columns from the selected columns only
-            selected_renamed_cols = [
-                app_instance.column_renames.get(col, col)
-                for col in app_instance.selected_columns
-            ]
-            for col in selected_renamed_cols:
-                if col in row:
-                    entry_text_str += f"{col}: {format_value_for_prompt(row[col])}\n"
-            # Remove trailing newline
-            if entry_text_str.endswith("\n"):
-                entry_text_str = entry_text_str[:-1]
-
-            # Construct the prompt
-            prompt = construct_prompt(
-                data_format_description=data_format_description,
-                entry_text=entry_text_str,
-                codebook=app_instance.codebook,
-                examples=app_instance.examples,
-                instructions="You are an assistant that evaluates data entries.",
-                selected_fields=app_instance.selected_fields,
-                output_format_example={
-                    field: "Your rating here" for field in app_instance.selected_fields
-                },
-            )
-
-            if debug_mode:
-                st.write("**Constructed Prompt:**")
-                st.code(prompt)
-
-            # Call the LLM
-            response, usage = app_instance.llm_client.get_response(
-                prompt=prompt,
-                model=app_instance.selected_model,
-                app_instance=app_instance,
-                verbose=False,
-            )
-
-            # Parse the LLM response into a dictionary
-            parsed = parse_llm_response(response, app_instance.selected_fields)
-            ## Count parse fails
-            failed_parse = (not parsed) or all(v is None for v in parsed.values())
-            if failed_parse:
-                parse_fail_count += 1
-            fail_rate = parse_fail_count / total
-            if fail_rate > 0.20:
-                st.error(
-                    f"### 🚨 Run stopped  \nMore than 20% ({parse_fail_count} out of {total} entries = {fail_rate*100:.1f}%) of the LLM responses could not be parsed.  \nThis suggests that the model ran out of tokens while generating its response.  \nTry increasing the **Maximum tokens limit** (Step 5 > Advanced settings) and run the analysis again."
-                )
-                early_stop = True
-                break
-
-            # ------------------------------------------------------------------
-            # Optional: partial numeric extraction from label column
-            # (If label_type is 'Integer' or 'Float', tries to extract a number)
-            # ------------------------------------------------------------------
-            label_column = st.session_state.get("label_column")
-            label_type = st.session_state.get("label_type")
-
-            if label_column and label_column in parsed:
-
-                def extract_numeric_value(value, target_type):
-                    import re
-
-                    if isinstance(value, (int, float)):
-                        return value
-
-                    str_value = str(value)
-                    # Look for integer first
-                    int_match = re.search(r"\b(\d+)\b", str_value)
-                    if int_match:
-                        try:
-                            return (
-                                int(int_match.group(1))
-                                if target_type == "Integer"
-                                else float(int_match.group(1))
-                            )
-                        except ValueError:
-                            pass
-
-                    # Look for decimal
-                    float_match = re.search(r"\b(\d+\.\d+)\b", str_value)
-                    if float_match:
-                        try:
-                            return (
-                                int(float_match.group(1).split(".")[0])
-                                if target_type == "Integer"
-                                else float(float_match.group(1))
-                            )
-                        except ValueError:
-                            pass
-
-                    # If no numeric value found, return None
-                    return None
-
-                # Attempt best-effort numeric conversion
-                if label_type == "Integer":
-                    converted_value = extract_numeric_value(
-                        parsed[label_column], "Integer"
-                    )
-                    if converted_value is not None:
-                        parsed[label_column] = converted_value
-                    else:
-                        st.warning(
-                            f"Could not extract an integer from '{parsed[label_column]}' at row {idx}. Keeping as text."
-                        )
-                elif label_type == "Float":
-                    converted_value = extract_numeric_value(
-                        parsed[label_column], "Float"
-                    )
-                    if converted_value is not None:
-                        parsed[label_column] = converted_value
-                    else:
-                        st.warning(
-                            f"Could not extract a float from '{parsed[label_column]}' at row {idx}. Keeping as text."
-                        )
-                else:
-                    # If "Text", just ensure it's string
-                    parsed[label_column] = str(parsed[label_column])
-
-            # ------------------------------------------------------------------
-            # Merge in annotation columns that might not be in row.to_dict()
-            # If your app_instance.processed_data does NOT have them, fetch from app_instance.data:
-            # ------------------------------------------------------------------
-            annotation_dict = {}
-            if app_instance.data is None:
-                # Possibly raise an error or return
-                raise ValueError(
-                    "app_instance.data is None, cannot merge annotation columns."
-                )
-
-            for ann_col in app_instance.annotation_columns:
-                if ann_col in app_instance.data.columns:
-                    annotation_dict[ann_col] = app_instance.data.loc[idx, ann_col]
-
-            # Combine everything: original row data, LLM parsed fields, annotation columns
-            combined = {**row.to_dict(), **parsed, **annotation_dict}
-            # Add run number for multi-run analysis
-            combined["run"] = run_number
-            results.append(combined)
-
-        except Exception as e:
-            st.error(f"Error processing row {idx}: {e}")
-            continue
-
-        progress_bar.progress((i + 1) / total)
-
-    # ------------------------------------------------------------------
-    # Report parsing issues to the user
-    # ------------------------------------------------------------------
-    if parse_fail_count > 0 and not early_stop:
-        # Informative message
-        st.warning(
-            f"{parse_fail_count} out of {total} entries ({fail_rate*100:.1f}%) could not be parsed and has been left empty. This often happens when the model output is truncated. Increasing the **Maximum tokens limit** (Step 5 > Advanced settings) might avoid this."
-        )
-
-    # ------------------------------------------------------------------
-    # Build results_df from all processed rows
-    # ------------------------------------------------------------------
-    results_df = pd.DataFrame(results)
-
-    # ------------------------------------------------------------------
-    # Final Type Conversions for annotation cols and label col
-    # ------------------------------------------------------------------
-    label_type = st.session_state.get("label_type", None)
-    label_column = st.session_state.get("label_column", None)
-
-    if label_type and not results_df.empty:
-        for ann_col in app_instance.annotation_columns:
-            if ann_col in results_df.columns:
-                col = results_df[ann_col]
-                # nan_count = col.isna().sum()
-                # if nan_count > 0:
-                #     st.warning(
-                #         f"Annotation column '{ann_col}' contains {nan_count} missing values."
-                #     )
-                try:
-                    if label_type == "Integer":
-                        # Convert only non-NaN values to avoid useless warnings
-                        mask = col.notna()
-                        results_df.loc[mask, ann_col] = col[mask].astype(int)
-                    elif label_type == "Float":
-                        results_df[ann_col] = col.astype(float)
-                    else:  # treat as string
-                        results_df[ann_col] = col.astype(str)
-                except (ValueError, TypeError):
-                    st.warning(
-                        f"Could not fully convert annotation column '{ann_col}' to {label_type}."
-                    )
-
-        if label_column and label_column in results_df.columns:
-            col = results_df[label_column]
-            nan_count = col.isna().sum()
-            if nan_count > 0:
-                st.warning(
-                    f"LLM label column '{label_column}' contains {nan_count} missing values."
-                )
-
+        completion_records = []
+        valid_completions = []
+        for completion_number in range(1, n_completions + 1):
+            record: dict[str, Any] = {
+                "completion": completion_number,
+                "raw_response": None,
+                "usage": {},
+                "error": None,
+            }
             try:
-                if label_type == "Integer":
-                    # Convert only non-NaN values to avoid useless warnings
-                    mask = col.notna()
-                    results_df.loc[mask, label_column] = col[mask].astype(int)
-                elif label_type == "Float":
-                    results_df[label_column] = col.astype(float)
-                else:  # treat as string
-                    results_df[label_column] = col.astype(str)
-            except (ValueError, TypeError):
-                st.warning(
-                    f"Could not convert LLM label column '{label_column}' to {label_type}."
+                selected = [
+                    app_instance.column_renames.get(column, column)
+                    for column in app_instance.selected_columns
+                ]
+                missing = [column for column in selected if column not in row]
+                if missing:
+                    raise ValueError(f"Prompt columns missing from the row: {missing}")
+                entry = "\n".join(
+                    f"{column}: {format_value_for_prompt(row[column])}"
+                    for column in selected
                 )
-
-    return results_df, early_stop
+                prompt = construct_prompt(
+                    data_format_description=description,
+                    entry_text=entry,
+                    codebook=app_instance.codebook,
+                    examples=app_instance.examples,
+                    instructions="You are an assistant that evaluates data entries.",
+                    selected_fields=app_instance.selected_fields,
+                    output_format_example={
+                        field: "Your rating here"
+                        for field in app_instance.selected_fields
+                    },
+                )
+                combined["request_prompt"] = prompt
+                if debug_mode:
+                    st.code(prompt)
+                response, usage = app_instance.llm_client.get_response(
+                    prompt=prompt,
+                    model=app_instance.selected_model,
+                    app_instance=app_instance,
+                    verbose=False,
+                    **_request_options(app_instance),
+                )
+                record["raw_response"] = response
+                record["usage"] = _usage_record(usage)
+                parsed = _validate_response(
+                    parse_llm_response(response, app_instance.selected_fields),
+                    app_instance,
+                )
+                record["parsed"] = parsed
+                valid_completions.append(parsed)
+            except Exception as exc:
+                record["error"] = str(exc)
+            completion_records.append(record)
+        errors = [record["error"] for record in completion_records if record["error"]]
+        try:
+            combined.update(
+                _combine_completions(
+                    valid_completions, app_instance, failed_count=len(errors)
+                )
+            )
+            combined["annotation_status"] = "ok"
+            combined["annotation_error"] = "; ".join(errors) if errors else None
+        except ValueError as exc:
+            combined.update({field: None for field in app_instance.selected_fields})
+            combined["annotation_status"] = "error"
+            combined["annotation_error"] = "; ".join([str(exc), *errors])
+            failure_count += 1
+            st.error(f"Row {idx}: {combined['annotation_error']}")
+        combined["n_completions_valid"] = len(valid_completions)
+        combined["completion_records"] = json.dumps(
+            completion_records, ensure_ascii=False, default=str
+        )
+        combined["raw_response"] = json.dumps(
+            [r["raw_response"] for r in completion_records], ensure_ascii=False
+        )
+        combined["usage"] = json.dumps(
+            [r["usage"] for r in completion_records], default=str
+        )
+        results.append(combined)
+        # Preserve progress on each row for download/recovery on UI reruns.
+        st.session_state["partial_results_df"] = pd.DataFrame(results)
+        progress_bar.progress((position + 1) / total)
+        # A short grace period avoids abandoning a run on its first isolated failure.
+        if position + 1 >= min(5, total) and failure_count / (position + 1) > 0.20:
+            early_stop = True
+            st.error(
+                "Run stopped: more than 20% of attempted rows failed. Partial results and raw responses are retained."
+            )
+            break
+    return pd.DataFrame(results), early_stop
 
 
 def _process_multiple_runs(
@@ -357,6 +457,9 @@ def _process_multiple_runs(
               due to a high parse failure rate, False otherwise.
     """
     all_results = []
+    early_stop = False
+    if n_runs < 1:
+        raise ValueError("n_runs must be at least one.")
 
     for run in range(1, n_runs + 1):
         st.info(f"Processing run {run} of {n_runs}...")
@@ -365,12 +468,17 @@ def _process_multiple_runs(
         run_results_df, early_stop = _process_data_with_llm(
             app_instance, data_to_process, debug_mode, run_number=run
         )
+        all_results.append(run_results_df)
+        st.session_state["partial_results_df"] = pd.concat(
+            all_results, ignore_index=True
+        )
         if early_stop:
             break
-        all_results.append(run_results_df)
 
     # Combine all runs into a single DataFrame
-    combined_results_df = pd.concat(all_results, ignore_index=True)
+    combined_results_df = (
+        pd.concat(all_results, ignore_index=True) if all_results else pd.DataFrame()
+    )
 
     return combined_results_df, early_stop
 
@@ -530,74 +638,19 @@ def run_analysis(
                     "Original unfiltered data not found. Using filtered data instead."
                 )
 
-            # Identify rows that have been processed in Step 6 (now filtered to selected run)
-            processed_indices = set(previous_results_df.index)
-
-            # Get all indices from the original data
-            all_indices = set(original_data.index)
-
-            # Find indices of rows that haven't been processed yet
-            remaining_indices = all_indices - processed_indices
-
-            if len(remaining_indices) == 0:
+            try:
+                data_subset = _remaining_data(app_instance, previous_results_df)
+            except ValueError as exc:
+                st.error(str(exc))
+                return None
+            if data_subset.empty:
                 st.success(
-                    "All data has already been processed in Step 6. No remaining data to analyze."
+                    "All source rows have successful results. No remaining data to annotate."
                 )
                 return previous_results_df
-
-            # Create a DataFrame with the remaining data
-            # We need to ensure the remaining data has the same columns as processed_data
-            # First, get the remaining rows from the original data
-            remaining_original = original_data.loc[list(remaining_indices)]
-
-            # Then, select only the columns that are in processed_data
-            processed_columns = app_instance.processed_data.columns
-            remaining_columns = [
-                col for col in processed_columns if col in remaining_original.columns
-            ]
-
-            # Create the final data subset with the correct columns
-            data_subset = remaining_original[remaining_columns]
-
-            # Debug information
-            st.write(f"Debug: Total rows in original data: {len(original_data)}")
-            st.write(f"Debug: Rows already processed: {len(processed_indices)}")
-            st.write(f"Debug: Remaining rows to process: {len(remaining_indices)}")
-
-            # Count annotated vs non-annotated rows in the remaining data
-            if app_instance.annotation_columns:
-                # Get the total number of rows in the original dataset
-                total_original_rows = len(original_data)
-
-                # Get the number of rows with annotations in the original dataset
-                has_annotations_original = (
-                    original_data[app_instance.annotation_columns].notna().all(axis=1)
-                )
-                annotated_original_count = has_annotations_original.sum()
-
-                # Get the number of rows with annotations that were already processed
-                processed_annotated_count = len(previous_results_df)
-
-                # Calculate remaining rows with annotations
-                remaining_annotated_count = (
-                    annotated_original_count - processed_annotated_count
-                )
-
-                # Calculate rows without annotations (these weren't processed in Step 6)
-                non_annotated_count = total_original_rows - annotated_original_count
-
-                # Total remaining rows
-                total_remaining = remaining_annotated_count + non_annotated_count
-
-                st.info(
-                    f"Found {total_remaining} rows that haven't been processed yet:"
-                )
-                st.info(f"- {remaining_annotated_count} rows with annotations")
-                st.info(f"- {non_annotated_count} rows without annotations")
-            else:
-                st.info(
-                    f"Found {len(data_subset)} rows that haven't been processed yet."
-                )
+            st.info(
+                f"{len(data_subset)} source rows remain, including any previously failed rows."
+            )
 
             # ------------------------------------------------------------------
             # Let user pick how many rows to process
@@ -666,11 +719,18 @@ def run_analysis(
                         prompt=prompt,
                         model=app_instance.selected_model,
                         app_instance=app_instance,
+                        **_request_options(app_instance),
                     )
                     cost_for_one = openai_api_calculate_cost(
-                        usage, app_instance.selected_model
+                        usage,
+                        app_instance.selected_model,
+                        provider=getattr(app_instance, "selected_provider", None),
                     )
-                    total_cost_estimate = cost_for_one * num_rows
+                    total_cost_estimate = (
+                        cost_for_one
+                        * num_rows
+                        * int(getattr(app_instance, "n_completions", 1))
+                    )
 
                     st.info(
                         f"Estimated cost for processing one entry: ${cost_for_one:.4f}"
@@ -719,7 +779,12 @@ def run_analysis(
                 )
 
                 # For Step 8: Combine with previous results
-                combined_results_df = pd.concat([previous_results_df, results_df])
+                combined_results_df = pd.concat(
+                    [previous_results_df, results_df], ignore_index=True
+                )
+                combined_results_df = combined_results_df.drop_duplicates(
+                    "_source_index", keep="last"
+                )
 
                 # Update the session state with the combined results
                 app_instance.results = combined_results_df.to_dict("records")
@@ -766,7 +831,7 @@ def run_analysis(
                 # Optional: Provide a download button for combined results
                 filename_input = st.text_input(
                     "**Enter a filename for your combined results:**",
-                    value="complete_analysis_results.xlsx",
+                    value=f"complete_analysis_results_{datetime.now():%Y%m%d_%H%M%S_%f}.xlsx",
                     key="combined_results_filename_input",
                 )
                 if not filename_input.endswith(".xlsx"):
@@ -866,6 +931,20 @@ def run_analysis(
                 key="n_runs_input",
                 help="Number of times to run the analysis on the same data. More runs provide better consistency estimates but increase cost.",
             )
+            app_instance.n_runs = int(n_runs)
+            n_completions = st.number_input(
+                "Completions per question within each run:",
+                min_value=1,
+                max_value=10,
+                value=int(getattr(app_instance, "n_completions", 1)),
+                step=1,
+                key="n_completions_input",
+                help="Vote separately on each label field. Ties use the first tied completion, matching the notebooks. All responses are saved.",
+            )
+            app_instance.n_completions = int(n_completions)
+            st.caption(
+                f"Planned calls: {num_rows} questions × {n_runs} runs × {n_completions} completions = {num_rows * n_runs * n_completions}."
+            )
 
             # ------------------------------------------------------------------
             # Cost Estimation button (optional, for one entry)
@@ -910,17 +989,22 @@ def run_analysis(
                         prompt=prompt,
                         model=app_instance.selected_model,
                         app_instance=app_instance,
+                        **_request_options(app_instance),
                     )
                     cost_for_one = openai_api_calculate_cost(
-                        usage, app_instance.selected_model
+                        usage,
+                        app_instance.selected_model,
+                        provider=getattr(app_instance, "selected_provider", None),
                     )
-                    total_cost_estimate = cost_for_one * num_rows * n_runs
+                    total_cost_estimate = (
+                        cost_for_one * num_rows * n_runs * n_completions
+                    )
 
                     st.info(
                         f"Estimated cost for processing one entry: ${cost_for_one:.4f}"
                     )
                     st.info(
-                        f"Estimated cost for {num_rows} entries × {n_runs} runs: ${total_cost_estimate:.4f}"
+                        f"Estimated cost for {num_rows} entries × {n_runs} runs × {n_completions} completions: ${total_cost_estimate:.4f}"
                     )
 
                     st.session_state["cost_for_one"] = cost_for_one
@@ -1035,7 +1119,7 @@ def run_analysis(
 
                 filename_input = st.text_input(
                     "**Enter a filename for your results:**",
-                    value="analysis_results",
+                    value=f"analysis_results_{datetime.now():%Y%m%d_%H%M%S_%f}",
                     key="results_filename_input",
                 )
 

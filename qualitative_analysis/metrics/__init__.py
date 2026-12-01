@@ -10,6 +10,15 @@ from typing import Any, Dict, Tuple
 
 
 _EXPORTS: Dict[str, Tuple[str, str]] = {
+    # Empirical agreement ceilings
+    "compute_maximum_mean_kappa": (
+        "qualitative_analysis.metrics.agreement_ceiling",
+        "compute_maximum_mean_kappa",
+    ),
+    "compute_maximum_replacement_alpha": (
+        "qualitative_analysis.metrics.agreement_ceiling",
+        "compute_maximum_replacement_alpha",
+    ),
     # Kappa metrics
     "compute_cohens_kappa": (
         "qualitative_analysis.metrics.kappa",
@@ -33,6 +42,10 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "qualitative_analysis.metrics.krippendorff",
         "print_non_inferiority_results",
     ),
+    "krippendorff_results_to_dataframe": (
+        "qualitative_analysis.metrics.krippendorff",
+        "krippendorff_results_to_dataframe",
+    ),
     # Classification metrics
     "ClassMetrics": ("qualitative_analysis.metrics.classification", "ClassMetrics"),
     "GlobalMetrics": ("qualitative_analysis.metrics.classification", "GlobalMetrics"),
@@ -49,6 +62,10 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "compute_classification_metrics_from_results",
     ),
     # ALT test
+    "run_alt_test_ipw": (
+        "qualitative_analysis.metrics.alt_imbalance",
+        "run_alt_test_ipw",
+    ),
     "benjamini_yekutieli_correction": (
         "qualitative_analysis.metrics.alt_test",
         "benjamini_yekutieli_correction",

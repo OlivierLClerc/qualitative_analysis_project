@@ -40,6 +40,10 @@ def compare_with_external_judgments(app_instance: Any) -> None:
             create_default_if_empty=False,
         )
         app_instance.evaluation_mappings = evaluation_mappings
+        for mapping in evaluation_mappings:
+            allowed = getattr(app_instance, "field_enums", {}).get(mapping["llm_field"])
+            if allowed is not None:
+                mapping["allowed_labels"] = list(allowed)
         st.session_state["evaluation_mappings"] = evaluation_mappings
 
         if not evaluation_mappings:
@@ -52,6 +56,9 @@ def compare_with_external_judgments(app_instance: Any) -> None:
             ui_key_prefix=ANNOTATION_EVALUATION_PREFIX,
             comparison_label="LLM field",
             comparison_entity_name="LLM",
+            use_mapping_kappa_weights=True,
+            use_mapping_kripp_level_of_measurement=True,
+            enable_classical_krippendorff=True,
             intro_markdown="""
 This step measures how closely your LLM outputs align with existing human annotations.
 Each evaluation mapping is computed independently, so you can compare several dimensions

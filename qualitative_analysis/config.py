@@ -9,7 +9,7 @@ API usage cost estimation in the app.
 
 import os
 from dotenv import load_dotenv
-from typing import Dict, Any
+from typing import Any, Dict, List
 
 # Load environment variables from a .env file
 # This file should contain sensitive keys like API keys and endpoints.
@@ -78,19 +78,55 @@ MODEL_CONFIG: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Curated model choices shown by the Streamlit app.  Every hosted provider also
+# exposes a custom-model entry in the UI, so a newly released model can be used
+# immediately without waiting for this list to be updated.
+PROVIDER_MODELS: Dict[str, List[str]] = {
+    "openai": [
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-5.6-sol",
+        "gpt-4o",
+        "gpt-4o-mini",
+    ],
+    "anthropic": [
+        "claude-sonnet-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-8",
+        "claude-fable-5",
+    ],
+    "openrouter": [
+        "openai/gpt-5.4-nano",
+        "google/gemini-3.5-flash",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-haiku-4.5",
+        "anthropic/claude-opus-4.8",
+        "anthropic/claude-fable-5",
+        "openai/gpt-5.6-luna",
+        "openai/gpt-5.6-terra",
+        "openai/gpt-5.6-sol",
+    ],
+}
+
+
 # Pricing information for different models.
-# The prices are in dollars per token, where:
-#   - 'prompt'     = cost per input token
-#   - 'completion' = cost per output token
-# Values are approximate / illustrative and are mainly used for relative
-# cost estimation inside the app.
+# The prices are standard API rates in USD per million tokens, where:
+#   - 'prompt'     = dollars per million input tokens
+#   - 'completion' = dollars per million output tokens
+# Cached-token, batch, long-context, tool, and promotional adjustments are not
+# represented here. OpenRouter prices are refreshed from its public model API
+# by cost_estimation.py when network access is available.
 MODEL_PRICES: Dict[str, Dict[str, float]] = {
-    # OpenAI models - https://openai.com/api/pricing/
-    # "gpt-4o": {"prompt": 0.0025, "completion": 0.01},
-    # "gpt-4o-mini": {
-    #     "prompt": 0.00015,
-    #     "completion": 0.0006,
-    # },
+    # OpenAI: https://openai.com/api/pricing/
+    "gpt-5.6": {"prompt": 5, "completion": 30},
+    "gpt-5.6-sol": {"prompt": 5, "completion": 30},
+    "gpt-5.6-terra": {"prompt": 2.5, "completion": 15},
+    "gpt-5.6-luna": {"prompt": 1, "completion": 6},
+    "gpt-4o": {
+        "prompt": 2.5,  # $2.50 per million input tokens
+        "completion": 10,  # $10.00 per million output tokens
+    },
+    "gpt-4o-mini": {"prompt": 0.15, "completion": 0.6},
     "gpt-5.1": {
         "prompt": 1.25,  # $1.25 per million input tokens
         "completion": 10,  # $10.00 per million output tokens
@@ -107,7 +143,13 @@ MODEL_PRICES: Dict[str, Dict[str, float]] = {
         "prompt": 15,  # $15.00 per million input tokens
         "completion": 120,  # $120.00 per million output tokens
     },
-    # Anthropic models - https://platform.claude.com/docs/en/about-claude/pricing
+    # Anthropic standard rates:
+    # https://platform.claude.com/docs/en/about-claude/models/overview
+    "claude-fable-5": {"prompt": 10, "completion": 50},
+    "claude-opus-4-8": {"prompt": 5, "completion": 25},
+    "claude-sonnet-5": {"prompt": 3, "completion": 15},
+    "claude-haiku-4-5": {"prompt": 1, "completion": 5},
+    "claude-haiku-4-5-20251001": {"prompt": 1, "completion": 5},
     # "claude-3-7-sonnet-20250219": {     /!\DEPRECATED
     #     "prompt": 0.0030,
     #     "completion": 0.0150,
@@ -133,8 +175,17 @@ MODEL_PRICES: Dict[str, Dict[str, float]] = {
         "prompt": 2,  # $2.00 per million input tokens
         "completion": 12,  # $12.00 per million output tokens
     },
-    # Common OpenRouter models (pricing may vary - check https://openrouter.ai/models for current rates)
-    # Note: For models not listed here, cost estimation will show a generic message
+    # OpenRouter offline fallbacks. Live rates from
+    # https://openrouter.ai/api/v1/models take precedence when available.
+    "openai/gpt-5.4-nano": {"prompt": 0.2, "completion": 1.25},
+    "google/gemini-3.5-flash": {"prompt": 1.5, "completion": 9},
+    "openai/gpt-5.6-sol": {"prompt": 5, "completion": 30},
+    "openai/gpt-5.6-terra": {"prompt": 2.5, "completion": 15},
+    "openai/gpt-5.6-luna": {"prompt": 1, "completion": 6},
+    "anthropic/claude-fable-5": {"prompt": 10, "completion": 50},
+    "anthropic/claude-opus-4.8": {"prompt": 5, "completion": 25},
+    "anthropic/claude-sonnet-5": {"prompt": 3, "completion": 15},
+    "anthropic/claude-haiku-4.5": {"prompt": 1, "completion": 5},
     "openai/gpt-4o": {
         "prompt": 2.5,  # $2.50/M input tokens
         "completion": 10,  # $10/M output tokens
@@ -144,8 +195,8 @@ MODEL_PRICES: Dict[str, Dict[str, float]] = {
         "completion": 0.6,  # $0.6/M output tokens
     },
     "anthropic/claude-3.5-sonnet": {
-        "prompt": 0.8,  # $0.8/M input tokens
-        "completion": 4,  # $4/M output tokens
+        "prompt": 3,  # $3/M input tokens
+        "completion": 15,  # $15/M output tokens
     },
     "anthropic/claude-3.7-sonnet": {
         "prompt": 3,  # $3/M input tokens

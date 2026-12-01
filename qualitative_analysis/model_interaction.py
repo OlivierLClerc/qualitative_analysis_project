@@ -42,6 +42,8 @@ Functions:
 """
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
+from contextvars import ContextVar
 import openai
 import httpx
 from anthropic import Anthropic
@@ -50,6 +52,24 @@ from types import SimpleNamespace
 from typing import Optional, List, Dict, Any
 import time
 import re
+
+
+_SESSION_CLIENTS = ContextVar("qualitative_analysis_session_clients", default=None)
+
+
+@contextmanager
+def use_session_clients(clients):
+    """Supply session-local clients without changing global API credentials.
+
+    Keys are provider names or (provider, model) tuples. Context isolation is
+    important when multiple Streamlit users run the notebook backend at once.
+    """
+    token = _SESSION_CLIENTS.set(dict(clients))
+    try:
+        yield
+    finally:
+        _SESSION_CLIENTS.reset(token)
+
 
 GENAI_IMPORT_ERROR: Optional[BaseException] = None
 try:
@@ -211,7 +231,7 @@ class OpenAILLMClient(LLMClient):
             The user prompt to send to the language model.
 
         model : str
-            The OpenAI model name (e.g., "gpt-3.5-turbo", "gpt-4", etc.).
+            The OpenAI model ID (for example, ``"gpt-5.6-luna"``).
 
         **kwargs : dict, optional
             Additional arguments such as:
@@ -463,7 +483,7 @@ class AnthropicLLMClient(LLMClient):
         - prompt (str):
             The input text prompt to send to the language model.
         - model (str):
-            The identifier of the Anthropic model to use (e.g., "claude-3-7-sonnet-20250219").
+            The Anthropic model ID (for example, ``"claude-sonnet-5"``).
         - **kwargs:
             Additional keyword arguments for the Anthropic API call, such as:
                 - temperature (float): Controls the randomness of the output (default is 0.0).
@@ -897,12 +917,21 @@ class OpenRouterLLMClient(LLMClient):
         ]
 
         try:
-            response = self.client.chat.completions.create(
-                model=model,
-                messages=messages,  # type: ignore[arg-type]
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
+            if is_gpt5_model(model):
+                # Current OpenAI GPT-5 models exposed through OpenRouter use
+                # max_completion_tokens and do not accept temperature.
+                response = self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # type: ignore[arg-type]
+                    max_completion_tokens=max_tokens,
+                )
+            else:
+                response = self.client.chat.completions.create(
+                    model=model,
+                    messages=messages,  # type: ignore[arg-type]
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
 
             if verbose:
                 print("\n=== LLM Response ===")
@@ -1143,6 +1172,12 @@ def get_llm_client(
     ImportError
         If vLLM is requested but not installed.
     """
+    session_clients = _SESSION_CLIENTS.get()
+    if session_clients is not None:
+        client = session_clients.get((provider, model), session_clients.get(provider))
+        if client is None:
+            raise ValueError(f"No session client configured for provider {provider!r}.")
+        return client
     if provider.lower() == "azure":
         return AzureOpenAILLMClient(
             api_key=config["api_key"],

@@ -3,6 +3,7 @@ Module for handling field selection and evaluation mapping configuration.
 """
 
 from typing import Any, List
+import json
 
 import streamlit as st
 
@@ -11,6 +12,7 @@ from streamlit_app.evaluation_mappings import (
 )
 from streamlit_app.evaluation_mapping_editor import render_evaluation_mapping_editor
 from streamlit_app.session_management import save_session
+from streamlit_app.field_constraints import render_field_constraints_editor
 
 
 ANNOTATION_UI_PREFIX = "annotation_"
@@ -37,10 +39,6 @@ def select_fields(app_instance: Any, step_number: int = 4) -> List[str]:
             The names should match the field names used in your codebook and examples.
             """,
             unsafe_allow_html=True,
-        )
-        st.caption(
-            "If you use the direct Gemini provider, field types and allowed values can be configured later "
-            f"in Step {step_number + 1} > Advanced settings."
         )
 
         previous_fields = list(app_instance.selected_fields)
@@ -97,6 +95,73 @@ def select_fields(app_instance: Any, step_number: int = 4) -> List[str]:
             st.session_state["evaluation_mappings"] = []
             st.session_state["evaluation_mappings_initialized"] = False
             clear_evaluation_result_cache(st.session_state, prefix=ANNOTATION_UI_PREFIX)
+
+        if extracted:
+            with st.container(border=True):
+                st.markdown("**Output validation and conditional ratings**")
+                render_field_constraints_editor(app_instance, step_number)
+                current_primary = getattr(app_instance, "primary_label_field", None)
+                choices = ["No conditional gate", *extracted]
+                if (
+                    st.session_state.get("primary_label_field_input", choices[0])
+                    not in choices
+                ):
+                    st.session_state["primary_label_field_input"] = choices[0]
+                primary = st.selectbox(
+                    "Primary label field (optional)",
+                    choices,
+                    index=(
+                        choices.index(current_primary)
+                        if current_primary in extracted
+                        else 0
+                    ),
+                    key="primary_label_field_input",
+                    help="Example: when Clarity is 0, set the other dimensions to null.",
+                )
+                gates = getattr(app_instance, "null_fields_when_primary", {}) or {}
+                if primary != choices[0]:
+                    old_value = next(iter(gates), 0)
+                    gate_value_text = st.text_input(
+                        "Primary value that disables the other fields",
+                        value=str(old_value),
+                        key="gate_value_input",
+                    )
+                    try:
+                        gate_value = json.loads(gate_value_text)
+                        if isinstance(gate_value, (list, dict)):
+                            raise ValueError("Use a single label.")
+                    except (ValueError, json.JSONDecodeError):
+                        gate_value = gate_value_text
+                    candidates = [field for field in extracted if field != primary]
+                    old_targets: List[str] = next(iter(gates.values()), [])
+                    if "gate_targets_input" in st.session_state:
+                        st.session_state["gate_targets_input"] = [
+                            field
+                            for field in st.session_state["gate_targets_input"]
+                            if field in candidates
+                        ]
+                    targets = st.multiselect(
+                        "Fields to set to null",
+                        candidates,
+                        default=[field for field in old_targets if field in candidates],
+                        key="gate_targets_input",
+                    )
+                    app_instance.primary_label_field = primary
+                    app_instance.null_fields_when_primary = {str(gate_value): targets}
+                else:
+                    app_instance.primary_label_field = None
+                    app_instance.null_fields_when_primary = {}
+                st.session_state["primary_label_field"] = (
+                    app_instance.primary_label_field
+                )
+                st.session_state["null_fields_when_primary"] = (
+                    app_instance.null_fields_when_primary
+                )
+        else:
+            app_instance.primary_label_field = None
+            app_instance.null_fields_when_primary = {}
+            st.session_state["primary_label_field"] = None
+            st.session_state["null_fields_when_primary"] = {}
 
         save_session(app_instance)
 

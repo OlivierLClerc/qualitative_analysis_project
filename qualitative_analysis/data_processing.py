@@ -177,7 +177,8 @@ def clean_and_normalize(series: pd.Series) -> pd.Series:
     Cleans and normalizes a pandas Series of text data.
 
     This function performs the following operations on each entry in the Series:
-        - Converts all values to strings.
+        - Preserves missing values.
+        - Converts non-missing values to strings.
         - Removes leading and trailing whitespace.
         - Normalizes Unicode characters using NFKD normalization to decompose accented characters.
 
@@ -195,7 +196,7 @@ def clean_and_normalize(series: pd.Series) -> pd.Series:
     -----
     - **Unicode Normalization (NFKD):** This decomposes characters into their base form and diacritical marks.
       For example, `'é'` becomes `'e' + '́'`.
-    - This function does not remove non-ASCII characters. For stricter cleaning, consider combining with `.encode()`.
+    - Diacritics and other non-ASCII characters are removed after normalization.
 
     Example:
     -------
@@ -207,20 +208,19 @@ def clean_and_normalize(series: pd.Series) -> pd.Series:
     2           naive
     dtype: object
     """
-    return (
-        series.astype(str)
-        .str.strip()
-        .apply(
-            lambda x: (
-                unicodedata.normalize("NFKD", x)
-                .replace("⁄", "/")  # otherwise problems with fractions
-                .encode("ascii", "ignore")
-                .decode("ascii")
-                if pd.notnull(x)
-                else x
-            )
+
+    def normalize_value(value: Any) -> Any:
+        if pd.isna(value):
+            return value
+
+        return (
+            unicodedata.normalize("NFKD", str(value).strip())
+            .replace("⁄", "/")  # otherwise problems with fractions
+            .encode("ascii", "ignore")
+            .decode("ascii")
         )
-    )
+
+    return series.apply(normalize_value)
 
 
 def sanitize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
@@ -254,10 +254,12 @@ def sanitize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     2  No line break
     """
     return df.apply(
-        lambda col: (
-            col.str.replace(r"\r", " ", regex=True)  # Keep line breaks \n
-            if col.dtype == "object"
-            else col
+        lambda col: col.map(
+            lambda value: (
+                value.replace("\r", " ").replace("\n", " ")
+                if isinstance(value, str)
+                else value
+            )
         )
     )
 

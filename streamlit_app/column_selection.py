@@ -64,8 +64,8 @@ def select_rename_describe_columns(
         st.markdown(
             """
             Select column(s) that contain *human annotations*.
-            Rows missing those annotations will be filtered out
-            so that the dataset in the first part of the analysis only includes fully annotated entries.
+            Missing human labels do not prevent annotation. Each metric filters
+            its own reference labels later, independently for each dimension.
             """,
             unsafe_allow_html=True,
         )
@@ -83,34 +83,21 @@ def select_rename_describe_columns(
         )
         st.session_state["annotation_columns"] = list(app_instance.annotation_columns)
 
-        # Initialize session state for the missing-annotation toggle if needed
-        if "allow_missing_annotations" not in st.session_state:
-            st.session_state["allow_missing_annotations"] = False
-
-        allow_missing = st.checkbox(
-            "Allow missing annotations (keep rows annotated by at least one selected annotator)",
-            key="allow_missing_annotations",
+        require_complete = st.checkbox(
+            "Only annotate rows with every selected human label (optional)",
+            value=False,
+            key="require_complete_annotations",
+            help="Leave off for gated dimensions (for example, unclear questions with no secondary ratings) or unlabeled data.",
         )
-
+        app_instance.original_data = data.copy()
+        st.session_state["original_data"] = app_instance.original_data
         if app_instance.annotation_columns:
-            app_instance.original_data = data.copy()
-            st.session_state["original_data"] = app_instance.original_data
             total_rows = len(data)
-
-            if allow_missing:
-                # Keep rows with at least one non-NA among selected annotation columns
-                filtered_data = data.dropna(
-                    how="all", subset=app_instance.annotation_columns
-                )
-                st.write(
-                    f"**Filtered** dataset to keep rows with at least one annotation in {app_instance.annotation_columns}."
-                )
-            else:
-                # Keep rows with non-NA in all selected annotation columns
-                filtered_data = data.dropna(subset=app_instance.annotation_columns)
-                st.write(
-                    f"**Filtered** dataset to keep only rows with annotations in all of {app_instance.annotation_columns}."
-                )
+            filtered_data = (
+                data.dropna(subset=app_instance.annotation_columns)
+                if require_complete
+                else data
+            )
 
             filtered_rows = len(filtered_data)
             st.write(
@@ -192,7 +179,7 @@ def select_rename_describe_columns(
         st.markdown(
             """
             ### **Normalization of Text Columns**
-            Select which columns (among your selected ones) contain textual data to be cleaned & normalized.
+            Select textual columns to trim. Accents and punctuation are preserved by default.
             """,
             unsafe_allow_html=True,
         )
@@ -228,10 +215,23 @@ def select_rename_describe_columns(
         # Store text columns in session state and app instance
         st.session_state["text_columns"] = text_cols
         app_instance.text_columns = text_cols
+        ascii_normalization = st.checkbox(
+            "Remove accents and non-ASCII characters (optional)",
+            value=False,
+            key="ascii_normalization",
+            help="Usually leave off: accents and punctuation can matter when judging clarity.",
+        )
+        app_instance.ascii_normalization = ascii_normalization
 
         # Clean and sanitize text columns
         for tcol in text_cols:
-            processed[tcol] = clean_and_normalize(processed[tcol])
+            processed[tcol] = (
+                clean_and_normalize(processed[tcol])
+                if ascii_normalization
+                else processed[tcol].map(
+                    lambda value: value.strip() if isinstance(value, str) else value
+                )
+            )
         processed = sanitize_dataframe(processed)
 
         # Step 2.6: Re-attach annotation columns in the processed data, so we can do Step 7 easily

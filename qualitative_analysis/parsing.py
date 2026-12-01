@@ -28,12 +28,16 @@ Functions:
 
 import json
 import re
+from typing import Any, Dict, List, Optional
+
 import pandas as pd
-from typing import Optional, Dict
 
 
 def parse_llm_response(
-    evaluation_text: str, selected_fields: Optional[list] = None
+    evaluation_text: str,
+    selected_fields: Optional[list] = None,
+    label_field: Optional[str] = None,
+    valid_labels: Optional[List[Any]] = None,
 ) -> dict:
     """
     Parses a language model's response and tries to extract specified fields
@@ -68,6 +72,14 @@ def parse_llm_response(
         If None or empty, all parsed fields are returned on success, and
         an empty dict is returned on failure.
 
+    label_field : Optional[str], optional
+        JSON field containing the classification label. When supplied together
+        with ``valid_labels``, its value is normalized to the corresponding
+        configured label and rejected if it is missing or out of range.
+
+    valid_labels : Optional[List[Any]], optional
+        Allowed values for ``label_field``.
+
     Returns
     -------
     dict
@@ -100,33 +112,81 @@ def parse_llm_response(
     """
     json_str = None
     try:
-        # Step 1: Find JSON block (including markdown variants)
-        json_match = re.search(
-            r"(?:```(?:json)?\n)?({.*?})(?:\n```)?", evaluation_text, re.DOTALL
-        )
-        if json_match is None:
-            raise ValueError("No JSON object found in the model response.")
+        # Step 1: Decode the first complete JSON object. A non-greedy regular
+        # expression stops at the first closing brace and therefore truncates
+        # nested objects such as the score-specific reasoning schema.
+        decoder = json.JSONDecoder()
+        parsed = None
+        for start, character in enumerate(evaluation_text):
+            if character != "{":
+                continue
+            try:
+                candidate, consumed = decoder.raw_decode(evaluation_text[start:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+                json_str = evaluation_text[start : start + consumed]
+                break
 
-        # Step 2: Clean JSON string
-        json_str = json_match.group(1)
+        # Preserve the tolerant legacy cleanup for slightly malformed flat
+        # JSON responses (comments or a trailing comma).
+        if parsed is None:
+            json_match = re.search(
+                r"(?:```(?:json)?\n)?({.*})(?:\n```)?",
+                evaluation_text,
+                re.DOTALL,
+            )
+            if json_match is None:
+                raise ValueError("No JSON object found in the model response.")
+            json_str = json_match.group(1)
 
-        ## Remove comments and trailing commas
-        json_str = re.sub(
-            r"/\*.*?\*/|//.*?$|#.*?$|,\s*}(?=\s*$)",
-            "",
-            json_str,
-            flags=re.DOTALL | re.MULTILINE,
-        )
+            # Remove comments and trailing commas before a closing object.
+            json_str = re.sub(
+                r"/\*.*?\*/|//.*?$|#.*?$",
+                "",
+                json_str,
+                flags=re.DOTALL | re.MULTILINE,
+            )
+            json_str = re.sub(r",\s*}", "}", json_str)
 
-        # Step 3: Parse JSON
-        parsed = json.loads(json_str)
+            # Step 2: Parse cleaned JSON
+            parsed = json.loads(json_str)
 
-        # Step 4: Validate types
-        if "Validity" in parsed:
-            if isinstance(parsed["Validity"], str):
-                parsed["Validity"] = int(parsed["Validity"])  # Try conversion
-            if parsed["Validity"] not in (0, 1):
-                raise ValueError(f"Invalid Validity: {parsed['Validity']}")
+        # Step 3: Validate the configured label field, if requested.
+        if valid_labels is not None:
+            if not label_field:
+                raise ValueError(
+                    "label_field must be provided when valid_labels is configured."
+                )
+            if not valid_labels:
+                raise ValueError("valid_labels must contain at least one label.")
+
+            value = parsed.get(label_field)
+            if value is None:
+                raise ValueError(f"Missing label field: {label_field!r}")
+
+            value_text = str(value).strip()
+            canonical_label = None
+            for configured_label in valid_labels:
+                if (
+                    value == configured_label
+                    or value_text == str(configured_label).strip()
+                ):
+                    canonical_label = configured_label
+                    break
+                try:
+                    if float(value) == float(configured_label):
+                        canonical_label = configured_label
+                        break
+                except (TypeError, ValueError):
+                    pass
+
+            if canonical_label is None:
+                raise ValueError(
+                    f"Invalid {label_field}: {value!r}; expected one of {valid_labels!r}"
+                )
+            parsed[label_field] = canonical_label
 
         # If selected_fields is None or empty, return all fields from the parsed JSON
         if not selected_fields:

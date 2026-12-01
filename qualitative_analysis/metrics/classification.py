@@ -23,6 +23,7 @@ from typing import List, Dict, Optional, Union, Any, TypedDict
 
 # Import utility functions
 from qualitative_analysis.metrics.utils import (
+    aggregate_metric_rows_over_runs,
     compute_majority_vote,
     ensure_numeric_columns,
 )
@@ -158,6 +159,7 @@ def compute_classification_metrics_from_results(
     labels: List[Any],
     show_runs: bool = False,
     coerce_numeric_columns: bool = True,
+    validation_ground_truth_column: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Compute classification metrics from detailed results DataFrame.
@@ -170,6 +172,16 @@ def compute_classification_metrics_from_results(
         List of column names containing human annotations.
     labels : List[Any]
         List of valid labels.
+    show_runs : bool, optional
+        If True, return each run followed by an aggregate row. The aggregate
+        metric columns are means of the per-run values and companion ``_std``
+        columns report their population standard deviations. If False, return
+        only the aggregate rows.
+    validation_ground_truth_column : str, optional
+        Consensus ground-truth column used for rows whose ``split`` is
+        ``"val"``. Training rows continue to use the majority of
+        ``annotation_columns``. This permits an external adjudicated validation
+        set without pretending that its consensus label is an additional rater.
 
     Returns
     -------
@@ -191,6 +203,8 @@ def compute_classification_metrics_from_results(
         "iteration",
         "ModelPrediction",
     ] + annotation_columns
+    if validation_ground_truth_column is not None:
+        required_columns.append(validation_ground_truth_column)
     missing_columns = [
         col for col in required_columns if col not in detailed_results_df.columns
     ]
@@ -206,13 +220,19 @@ def compute_classification_metrics_from_results(
     # Keep legacy coercion for existing notebook workflows, but allow callers that
     # already prepared the data to preserve text or float labels.
     if coerce_numeric_columns:
+        numeric_columns = ["ModelPrediction"] + annotation_columns
+        if validation_ground_truth_column is not None:
+            numeric_columns.append(validation_ground_truth_column)
         detailed_results_df = ensure_numeric_columns(
-            detailed_results_df, ["ModelPrediction"] + annotation_columns
+            detailed_results_df, numeric_columns
         )
 
-    # Determine grouping based on show_runs parameter
-    if show_runs:
-        # For show_runs=True, we need to handle both single and multi-iteration scenarios
+    # Metrics are always computed within each stochastic run when run metadata
+    # is available. ``show_runs`` only controls whether those detail rows are
+    # returned alongside their mean/std summary.
+    has_run_dimension = "run" in detailed_results_df.columns
+    if has_run_dimension:
+        # Handle single- and multi-iteration scenarios separately.
         # We'll process them separately to ensure proper grouping
 
         # Check if we have prompt_iteration column for iterative improvement
@@ -266,7 +286,7 @@ def compute_classification_metrics_from_results(
         all_groups = [(group_key, group, "aggregated") for group_key, group in grouped]
 
     for group_info in all_groups:
-        if show_runs:
+        if has_run_dimension:
             group_key, group, group_type = group_info
             prompt_name, iteration, run = group_key
         else:
@@ -290,11 +310,18 @@ def compute_classification_metrics_from_results(
         val_model_predictions = (
             val_data["ModelPrediction"].tolist() if use_validation_set else []
         )
-        val_human_annotations = (
-            {col: val_data[col].tolist() for col in annotation_columns}
-            if use_validation_set
-            else {}
-        )
+        if use_validation_set and validation_ground_truth_column is not None:
+            val_human_annotations = {
+                validation_ground_truth_column: val_data[
+                    validation_ground_truth_column
+                ].tolist()
+            }
+        else:
+            val_human_annotations = (
+                {col: val_data[col].tolist() for col in annotation_columns}
+                if use_validation_set
+                else {}
+            )
 
         # Initialize aggregated metrics
         aggregated_metrics = {
@@ -308,10 +335,12 @@ def compute_classification_metrics_from_results(
 
         # Add n_runs only for aggregated results
         if run == "aggregated":
-            aggregated_metrics["n_runs"] = len(set(group["run"]))
+            aggregated_metrics["n_runs"] = (
+                len(set(group["run"])) if "run" in group else 1
+            )
 
         # Add prompt iteration info if available
-        if "prompt_iteration" in detailed_results_df.columns and show_runs:
+        if "prompt_iteration" in detailed_results_df.columns and has_run_dimension:
             aggregated_metrics["prompt_iteration"] = (
                 group["prompt_iteration"].iloc[0] if len(group) > 0 else iteration
             )
@@ -383,121 +412,17 @@ def compute_classification_metrics_from_results(
         # Add to the list of aggregated results
         all_aggregated_results.append(aggregated_metrics)
 
-    # If show_runs=True, we also need to create aggregated results for each scenario
-    if show_runs:
-        # Group by scenario to create aggregated results
-        scenario_grouped = detailed_results_df.groupby(["prompt_name", "iteration"])
-
-        for (prompt_name, iteration), scenario_group in scenario_grouped:
-            # Split data into train and validation sets
-            train_data = scenario_group[scenario_group["split"] == "train"]
-            val_data = scenario_group[scenario_group["split"] == "val"]
-
-            # Extract validation setting
-            use_validation_set = len(val_data) > 0
-            n_runs = len(set(scenario_group["run"]))
-
-            # Extract model predictions and human annotations for train data
-            train_model_predictions = train_data["ModelPrediction"].tolist()
-            train_human_annotations = {
-                col: train_data[col].tolist() for col in annotation_columns
-            }
-
-            # Extract model predictions and human annotations for validation data if available
-            val_model_predictions = (
-                val_data["ModelPrediction"].tolist() if use_validation_set else []
-            )
-            val_human_annotations = (
-                {col: val_data[col].tolist() for col in annotation_columns}
-                if use_validation_set
-                else {}
-            )
-
-            # Initialize aggregated metrics
-            aggregated_metrics = {
-                "prompt_name": prompt_name,
-                "iteration": int(iteration),  # Ensure iteration is int
-                "run": "aggregated",  # Mark as aggregated
-                "n_runs": n_runs,
-                "use_validation_set": use_validation_set,
-                "N_train": len(train_data),
-                "N_val": len(val_data) if use_validation_set else 0,
-            }
-
-            # Compute metrics for train data
-            if train_model_predictions and all(
-                len(annotations) > 0 for annotations in train_human_annotations.values()
-            ):
-                try:
-                    # Compute classification metrics for train data
-                    train_classification_results = compute_classification_metrics(
-                        model_coding=train_model_predictions,
-                        human_annotations=train_human_annotations,
-                        labels=labels,
-                    )
-
-                    # Add global metrics to aggregated_metrics
-                    for metric_name, metric_value in train_classification_results[
-                        "global_metrics"
-                    ]["model"].items():
-                        aggregated_metrics[f"global_{metric_name}_train"] = metric_value
-
-                    # Add per-class metrics
-                    for label, class_metrics in train_classification_results[
-                        "per_class_metrics"
-                    ].items():
-                        for metric_name, metric_value in class_metrics["model"].items():
-                            aggregated_metrics[f"class_{label}_{metric_name}_train"] = (
-                                metric_value
-                            )
-
-                except Exception as e:
-                    print(
-                        f"Error computing aggregated train classification metrics: {e}"
-                    )
-
-            # Compute metrics for validation data if available
-            if (
-                use_validation_set
-                and val_model_predictions
-                and all(
-                    len(annotations) > 0
-                    for annotations in val_human_annotations.values()
-                )
-            ):
-                try:
-                    # Compute classification metrics for validation data
-                    val_classification_results = compute_classification_metrics(
-                        model_coding=val_model_predictions,
-                        human_annotations=val_human_annotations,
-                        labels=labels,
-                    )
-
-                    # Add global metrics to aggregated_metrics
-                    for metric_name, metric_value in val_classification_results[
-                        "global_metrics"
-                    ]["model"].items():
-                        aggregated_metrics[f"global_{metric_name}_val"] = metric_value
-
-                    # Add per-class metrics
-                    for label, class_metrics in val_classification_results[
-                        "per_class_metrics"
-                    ].items():
-                        for metric_name, metric_value in class_metrics["model"].items():
-                            aggregated_metrics[f"class_{label}_{metric_name}_val"] = (
-                                metric_value
-                            )
-
-                except Exception as e:
-                    print(
-                        f"Error computing aggregated validation classification metrics: {e}"
-                    )
-
-            # Add aggregated results to the list
-            all_aggregated_results.append(aggregated_metrics)
+    if has_run_dimension:
+        aggregated_run_metrics = aggregate_metric_rows_over_runs(all_aggregated_results)
+        all_aggregated_results.extend(aggregated_run_metrics)
 
     # Create DataFrame from the results
     summary_df = pd.DataFrame(all_aggregated_results)
+
+    if has_run_dimension and not show_runs:
+        summary_df = summary_df[summary_df["run"] == "aggregated"].reset_index(
+            drop=True
+        )
 
     # Ensure iteration column is int
     if "iteration" in summary_df.columns:

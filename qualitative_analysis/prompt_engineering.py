@@ -242,6 +242,7 @@ IMPORTANT:
         model=llm2_model_name,
         max_tokens=10000,
         temperature=temperature,
+        selected_fields=["new_prompt", "changes"],
         verbose=verbose,
     )
     if verbose:
@@ -319,6 +320,10 @@ def run_iterative_prompt_improvement(
     prompt_name = scenario.get("prompt_name", "default_prompt")
     max_iterations = scenario.get("max_iterations", 3)
     n_completions = scenario.get("n_completions", 1)
+    majority_vote_fields = scenario.get("majority_vote_fields")
+    field_valid_labels = scenario.get("field_valid_labels")
+    reasoning_fields_by_vote_field = scenario.get("reasoning_fields_by_vote_field")
+    null_fields_when_primary = scenario.get("null_fields_when_primary")
     initial_prompt = scenario["template"]
 
     response_template = scenario.get("response_template", None)
@@ -375,6 +380,7 @@ def run_iterative_prompt_improvement(
     current_prompt = initial_prompt
     best_prompt = initial_prompt
     best_accuracy = -1.0
+    best_iteration: Optional[int] = None
     iteration_rows = []
     prompt_history: List[Dict[str, Any]] = []
 
@@ -402,7 +408,13 @@ def run_iterative_prompt_improvement(
             verbose=verbose,
             json_output=json_output,
             selected_fields=selected_fields,
+            valid_labels=labels,
             n_completions=n_completions,
+            majority_vote_fields=majority_vote_fields,
+            field_valid_labels=field_valid_labels,
+            reasoning_fields_by_vote_field=reasoning_fields_by_vote_field,
+            null_fields_when_primary=null_fields_when_primary,
+            provider=provider_1,
         )
         end_time = time.time()
         train_tokens = train_totals["total_tokens_used"]
@@ -464,7 +476,13 @@ def run_iterative_prompt_improvement(
                 verbose=False,
                 json_output=json_output,
                 selected_fields=selected_fields,
+                valid_labels=labels,
                 n_completions=n_completions,
+                majority_vote_fields=majority_vote_fields,
+                field_valid_labels=field_valid_labels,
+                reasoning_fields_by_vote_field=reasoning_fields_by_vote_field,
+                null_fields_when_primary=null_fields_when_primary,
+                provider=provider_1,
             )
             end_time_val = time.time()
             val_tokens = val_totals["total_tokens_used"]
@@ -562,6 +580,11 @@ def run_iterative_prompt_improvement(
             "model": model_name_1,
             "prompt_name": prompt_name,
             "iteration": iteration,
+            # Retain both forms of the prompt. ``prompt_template`` is the
+            # refinable codebook, while ``evaluated_prompt`` is the exact text
+            # sent to LLM1 after the fixed response template is appended.
+            "prompt_template": current_prompt,
+            "evaluated_prompt": full_prompt,
             "kappa_train": kappa_train,
             "kappa_val": kappa_val,
             "accuracy_train": accuracy_train,
@@ -596,11 +619,13 @@ def run_iterative_prompt_improvement(
             if accuracy_val is not None and accuracy_val > best_accuracy:
                 best_accuracy = accuracy_val
                 best_prompt = current_prompt
+                best_iteration = iteration
         else:
             # When no validation set is provided, use training accuracy
             if accuracy_train > best_accuracy:
                 best_accuracy = accuracy_train
                 best_prompt = current_prompt
+                best_iteration = iteration
 
         bad_examples = []
         good_examples = []
@@ -667,6 +692,11 @@ def run_iterative_prompt_improvement(
                 break
 
         prev_accuracy_val = accuracy_val
+
+    for iteration_row in iteration_rows:
+        iteration_row["is_best_iteration"] = (
+            iteration_row["iteration"] == best_iteration
+        )
 
     if json_output and response_template:
         best_prompt = f"{best_prompt}\n\n{response_template}"

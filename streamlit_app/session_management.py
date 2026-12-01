@@ -11,6 +11,73 @@ import streamlit as st
 from streamlit_app.evaluation_mappings import sanitize_evaluation_mappings
 
 
+def _execution_settings(app_instance: Any) -> dict:
+    """Serializable execution settings only; never include credentials or clients."""
+    return {
+        "temperature": st.session_state.get(
+            "temperature", getattr(app_instance, "temperature", 0.0)
+        ),
+        "max_tokens": st.session_state.get(
+            "max_tokens", getattr(app_instance, "max_tokens", 5000)
+        ),
+        "n_runs": st.session_state.get(
+            "n_runs_input", getattr(app_instance, "n_runs", 1)
+        ),
+        "n_completions": st.session_state.get(
+            "n_completions_input", getattr(app_instance, "n_completions", 1)
+        ),
+        "primary_label_field": getattr(app_instance, "primary_label_field", None),
+        "null_fields_when_primary": getattr(
+            app_instance, "null_fields_when_primary", {}
+        ),
+        "ascii_normalization": st.session_state.get("ascii_normalization", False),
+        "require_complete_annotations": st.session_state.get(
+            "require_complete_annotations", False
+        ),
+        "gemini_system_instruction": getattr(
+            app_instance, "gemini_system_instruction", None
+        ),
+        "gemini_thinking_credits": getattr(app_instance, "gemini_thinking_credits", -1),
+    }
+
+
+def _restore_execution_settings(app_instance: Any, session_data: dict) -> None:
+    defaults: dict[str, Any] = {
+        "temperature": 0.0,
+        "max_tokens": 5000,
+        "n_runs": 1,
+        "n_completions": 1,
+        "primary_label_field": None,
+        "null_fields_when_primary": {},
+        "ascii_normalization": False,
+        "require_complete_annotations": False,
+        "gemini_system_instruction": None,
+        "gemini_thinking_credits": -1,
+    }
+    for name, default in defaults.items():
+        value = session_data.get(name, default)
+        setattr(app_instance, name, value)
+        st.session_state[name] = value
+    st.session_state["n_runs_input"] = app_instance.n_runs
+    st.session_state["n_completions_input"] = app_instance.n_completions
+    # Remove old keyed widget values so a second loaded configuration takes effect.
+    for key in list(st.session_state):
+        if key.startswith(
+            (
+                "temperature_step",
+                "max_tokens_step",
+                "field_type_step",
+                "field_use_enum_step",
+                "field_enum_values_step",
+                "annotation_evaluation_mapping_",
+                "gemini_system_instruction_step",
+            )
+        ):
+            del st.session_state[key]
+    for key in ("primary_label_field_input", "gate_value_input", "gate_targets_input"):
+        st.session_state.pop(key, None)
+
+
 def _build_session_signature(uploaded_file: Any) -> tuple[str, int, str]:
     """
     Create a stable signature so a loaded session is only applied once per file.
@@ -57,6 +124,7 @@ def load_previous_session(app_instance: Any) -> None:
         app_instance.selected_columns = session_data.get("selected_columns", [])
         app_instance.field_types = session_data.get("field_types", {})
         app_instance.field_enums = session_data.get("field_enums", {})
+        _restore_execution_settings(app_instance, session_data)
 
         # Get column_renames and ensure it only includes selected columns
         loaded_column_renames = session_data.get("column_renames", {})
@@ -80,6 +148,7 @@ def load_previous_session(app_instance: Any) -> None:
         app_instance.examples = session_data.get("examples", "")
         app_instance.selected_fields = session_data.get("selected_fields", [])
         app_instance.selected_model = session_data.get("selected_model", None)
+        app_instance.selected_provider = session_data.get("selected_provider", None)
         app_instance.annotation_columns = session_data.get("annotation_columns", [])
 
         # Get label column, type, and text columns
@@ -121,6 +190,7 @@ def load_previous_session(app_instance: Any) -> None:
         st.session_state["field_types"] = app_instance.field_types
         st.session_state["field_enums"] = app_instance.field_enums
         st.session_state["selected_model"] = app_instance.selected_model
+        st.session_state["selected_provider"] = app_instance.selected_provider
         st.session_state["annotation_columns"] = app_instance.annotation_columns
         st.session_state["label_column"] = label_column
         st.session_state["label_type"] = label_type
@@ -211,6 +281,7 @@ def save_session(app_instance: Any) -> None:
             filtered_column_descriptions[col] = desc
 
     session_data = {
+        **_execution_settings(app_instance),
         "selected_columns": app_instance.selected_columns,
         "column_renames": filtered_column_renames,
         "column_descriptions": filtered_column_descriptions,
@@ -220,6 +291,7 @@ def save_session(app_instance: Any) -> None:
         "field_types": getattr(app_instance, "field_types", {}),
         "field_enums": getattr(app_instance, "field_enums", {}),
         "selected_model": app_instance.selected_model,
+        "selected_provider": getattr(app_instance, "selected_provider", None),
         "annotation_columns": app_instance.annotation_columns,
         "label_column": (
             app_instance.evaluation_mappings[0]["llm_field"]
