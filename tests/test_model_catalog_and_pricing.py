@@ -1,6 +1,7 @@
 import io
 import json
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -14,6 +15,16 @@ from qualitative_analysis.model_interaction import OpenRouterLLMClient
 
 
 class ModelCatalogAndPricingTests(unittest.TestCase):
+    def test_openai_transport_pins_match_app_and_package_installation(self):
+        root = Path(__file__).resolve().parents[1]
+        requirements = (
+            (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        )
+        package_metadata = (root / "pyproject.toml").read_text(encoding="utf-8")
+        for requirement in ("openai==1.109.1", "httpx==0.28.1"):
+            self.assertIn(requirement, requirements)
+            self.assertIn(f'"{requirement}"', package_metadata)
+
     def setUp(self):
         clear_openrouter_pricing_cache()
 

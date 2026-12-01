@@ -123,7 +123,8 @@ def _raise_client_initialization_error(provider_name: str, exc: Exception) -> "N
             f"`openai` and `httpx` versions are incompatible in the active environment. "
             f"Detected versions: openai {openai.__version__}, httpx {httpx.__version__}. "
             "This project expects the pinned compatible pair, for example "
-            "`pip install openai==1.109.1 httpx==0.28.1`."
+            "`python -m pip install openai==1.109.1 httpx==0.28.1`. "
+            "Run this in the environment hosting Streamlit, then restart the app."
         ) from exc
     raise exc
 

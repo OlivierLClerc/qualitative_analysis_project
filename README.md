@@ -179,6 +179,19 @@ Displayed costs are estimates based on input and output token counts. Direct-pro
 
 ## Usage
 
+If OpenRouter/OpenAI initialization reports an OpenAI/HTTPX incompatibility,
+repair the environment running Streamlit (not a different notebook kernel):
+
+```bash
+conda activate qualitative-analysis
+python -m pip install openai==1.109.1 httpx==0.28.1
+python -m streamlit run app.py
+```
+
+Stop any existing Streamlit process before relaunching it. For a hosted app,
+deploy the updated `requirements.txt` and rebuild its environment; changing your
+local environment does not update the hosted one.
+
 To run the Manual Annotator, use:
 
 ```bash
